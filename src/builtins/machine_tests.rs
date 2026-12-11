@@ -553,11 +553,12 @@ fn tempfile_takes_an_extension_and_says_when_the_folder_isnt_there() {
     let (out, err, code, _) = crate::builtins::testkit::run_on(&dir, Played::default(), &format!("export TMPDIR='{}'; let f = (tempfile --ext .json); (basename $f) =~ '^tmp[0-9a-f]{{8}}\\.json$'; dirname $f", crate::value::path_text(&dir)));
     assert_eq!((out, err, code), (format!("true\n{}\n", crate::value::path_text(&dir)), String::new(), 0));
     assert!(fails("export TMPDIR=/no/such/folder/here; tempfile").contains("tempfile: /no/such/folder/here: "));
-    // (With none set, the computer's own)
-    let (out, err, _, _) = on(Played { os: "linux", ..Played::default() }, "unset TMPDIR; tempfile");
+    // (With none set, the computer's own: here the test's folder, so the file is made on any computer, where /tmp
+    // isn't there on Windows)
+    let own = temp_dir("tempfile-own");
+    let (out, err, _, _) = on(Played { temp: Some(crate::value::path_text(&own)), ..Played::default() }, "unset TMPDIR; tempfile");
     let made = std::path::PathBuf::from(out.trim());
-    assert!(err.is_empty() && made.starts_with("/tmp") && made.is_file(), "{out}{err}");
-    std::fs::remove_file(made).unwrap();
+    assert!(err.is_empty() && made.parent() == Some(own.as_path()) && made.is_file(), "{out}{err}");
 }
 
 #[test]

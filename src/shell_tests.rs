@@ -438,6 +438,22 @@ fn powershell_sort_and_select_leave_nulls_out_where_lists_keep_them() {
     assert_eq!(out, "3\n2\n2\n2\n");
 }
 
+/// A match's Groups are a collection PowerShell enumerates, so `.Matches.Groups[1]` of Select-String's result is the
+/// first match's group 1 (2026-12-10: it was nothing, and the page reading the crate's version found none).
+#[test]
+fn a_matchs_groups_are_enumerated_as_powershell_enumerates_them() {
+    let dir = temp_dir("shell");
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"2.3.4\"\n").unwrap();
+    let script = "$m = Select-String -Path 'Cargo.toml' -Pattern '^version = \"(.+)\"' | Select-Object -First 1\n\
+        $m.Matches.Groups.Count\n\
+        $m.Matches.Groups[1].Value\n\
+        @($m.Matches[0].Groups).Count\n\
+        $m.Matches[0].Groups.Count\n";
+    std::fs::write(dir.join("version.ps1"), script).unwrap();
+    let (out, err, _) = run(&dir, "./version.ps1");
+    assert_eq!((out.as_str(), err.as_str()), ("2\n2.3.4\n2\n2\n", ""));
+}
+
 /// [WildcardPattern]'s Escape, Unescape and ContainsWildcardCharacters give what PowerShell's give: a backtick before
 /// each of ` * ? [ ], taken out again only before those, and whether a special character is left unescaped.
 #[test]

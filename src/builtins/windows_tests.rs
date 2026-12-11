@@ -26,9 +26,7 @@ fn event_xml_is_read_for_its_parts() {
 
 #[test]
 fn windows_stores_say_they_need_windows_elsewhere() {
-    if crate::shell::os_name() == "windows" {
-        return;
-    }
+    // (The played computer is Linux on every computer, Windows too)
     let (_, err, _) = crate::testing::run(&crate::testing::temp_dir("windows"), "registry get HKCU:\\Software x");
     assert!(err.contains("registry: works only on Windows"), "{err}");
 }

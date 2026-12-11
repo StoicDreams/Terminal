@@ -65,8 +65,15 @@ pub(crate) mod testing {
             .join(format!("proxsh-test-{}-{name}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // (The real path, as the shell's folder: macOS's temporary folder is behind a link)
-        dir.canonicalize().unwrap()
+        // (The real path, as the shell's folder: macOS's temporary folder is behind a link. Windows gives it as a
+        // verbatim path, `\\?\C:\...`, which takes no `/` between names, where a shell's folder is `C:\...`:
+        // 2026-12-10, a script's "$PWD/" named no folder there)
+        let real = dir.canonicalize().unwrap();
+        let text = crate::value::path_text(&real);
+        match text.strip_prefix(r"\\?\") {
+            Some(drive) if drive.as_bytes().get(1) == Some(&b':') => PathBuf::from(drive),
+            _ => real,
+        }
     }
 
     /// The played computer's programs: `git` says its arguments, `fail` exits with its first, `upper` capitalizes its

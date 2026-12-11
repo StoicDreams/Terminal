@@ -352,10 +352,8 @@ fn objects_are_written_as_html_tables_and_lists() {
 #[test]
 fn secure_strings_keep_their_text_out_of_sight() {
     assert_eq!(ok("let s = (secure new \"p@ss\"); echo \"$s\" $s.Length; secure plain $s"), "System.Security.SecureString 4\np@ss\n");
-    let saved = if cfg!(windows) { None } else { Some("7000400073007300\n") };
-    if let Some(saved) = saved {
-        assert_eq!(ok("secure save (secure new \"p@ss\")"), saved);
-    }
+    // (A played Linux keeps the text as its bytes, on Windows too, where it was once encrypted with Windows' DPAPI)
+    assert_eq!(ok("secure save (secure new \"p@ss\")"), "7000400073007300\n");
     assert_eq!(ok("secure plain (secure read (secure save (secure new \"round trip\")))"), "round trip\n");
     assert_eq!(fails("secure read zz"), "secure: Input string was not in a correct format.\n");
     assert_eq!(fails("secure drop x"), "secure: no action 'drop' (new, read, plain or save)\n");
@@ -411,6 +409,18 @@ fn drives_are_the_disks_and_powershells_own() {
     windows.drive_list = vec!["C:\\".into(), "D:\\".into()];
     assert_eq!(on(windows, "psdrive | get Name | join ,; (psdrive C).Root"), "C,D,Alias,Cert,Env,Function,HKCU,HKLM,Temp,Variable,WSMan\nC:\\\n");
     assert_eq!(fails("psdrive Q"), "psdrive: Cannot find drive. A drive with the name 'Q' does not exist.\n");
+    // (The folder here from the drive's root, in a played folder, so it's on the played computer's drive)
+    let location = |os: &'static str, cwd: &str, drive: &str| {
+        let mut played = programs();
+        played.os = os;
+        played.drive_list = vec!["C:\\".into()];
+        let (mut shell, out, err) = crate::testing::shell_in(std::path::Path::new(cwd), played);
+        shell.run_source(&format!("(psdrive '{drive}').CurrentLocation"));
+        assert_eq!(err.text(), "");
+        out.text()
+    };
+    assert_eq!(location("linux", "/work/src", "/"), "work/src\n");
+    assert_eq!(location("windows", "C:\\work\\src", "C"), "work\\src\n");
 }
 
 #[test]

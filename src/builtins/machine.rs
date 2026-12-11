@@ -902,8 +902,7 @@ pub fn read_line(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 /// [IO.Path]::GetTempFileName().
 pub fn tempfile(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("tempfile", call.args, &call.bare, &["e|ext="])?;
-    let from_env = ["TMPDIR", "TEMP", "TMP"].iter().find_map(|n| shell.env_var(n).filter(|v| !v.is_empty()).map(String::from));
-    let dir = std::path::PathBuf::from(from_env.unwrap_or_else(|| if shell.system.os() == "windows" { "C:\\Windows\\Temp".into() } else { "/tmp".into() }));
+    let dir = std::path::PathBuf::from(shell.temp_folder());
     let ext = args.text("ext").unwrap_or_else(|| ".tmp".into());
     for _ in 0..100 {
         let name = format!("tmp{:08x}{ext}", super::data::next_random() as u32);

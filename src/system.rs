@@ -156,6 +156,11 @@ pub trait System: Send + Sync {
         crate::paths::PathStyle::of(self.os())
     }
 
+    /// The computer's own temporary folder, for when no TMPDIR, TEMP or TMP names one.
+    fn temp_folder(&self) -> String {
+        temp_folder_of(self.os()).into()
+    }
+
     /// The computer's name when it's kept in a file (`/etc/hostname`), without asking a program.
     fn host_name(&self) -> Option<String> {
         std::fs::read_to_string("/etc/hostname").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
@@ -443,6 +448,11 @@ mod native {
 
 pub use crate::computer::{Listener, NetAddress, ProcessInfo, Running, StartIo};
 
+/// An operating system's own temporary folder: Windows' `C:\Windows\Temp`, `/tmp` elsewhere.
+pub fn temp_folder_of(os: &str) -> &'static str {
+    if os == "windows" { "C:\\Windows\\Temp" } else { "/tmp" }
+}
+
 /// The computer's own processes.
 #[derive(Default)]
 pub struct RealSystem;
@@ -675,6 +685,9 @@ pub mod played {
         pub drive_list: Vec<String>,
         /// Whether this runs as an administrator, who may set the clock
         pub admin: bool,
+        /// Its own temporary folder, when not its operating system's usual one (a test's folder, so a file made
+        /// there is made on any computer)
+        pub temp: Option<String>,
         /// Called each time a command waits (its clock moves on by the wait, at once), as a test presses Ctrl+C
         pub on_sleep: Option<Box<dyn Fn(std::time::Duration) + Send + Sync>>,
         /// The port `free_port` gives
@@ -722,7 +735,10 @@ pub mod played {
                 offset: -60,
                 pid: 4000,
                 affinities: Mutex::default(),
-                os: crate::shell::os_name(),
+                // (Linux whichever computer runs the tests, so a test that doesn't say which computer it plays gives
+                // the same result on each: 2026-12-10, it was the computer running the tests, so the clipboard and
+                // opener tests asked for Linux's programs failed on macOS and Windows)
+                os: "linux",
                 host: Some(String::from("played-host")),
                 broken: Vec::new(),
                 refusing: None,
@@ -732,6 +748,7 @@ pub mod played {
                 disk: (3 << 30, 5 << 30),
                 drive_list: Vec::new(),
                 admin: false,
+                temp: None,
                 on_sleep: None,
                 free: 49_152,
                 ended: Mutex::default(),
@@ -857,6 +874,10 @@ pub mod played {
             self.host.clone()
         }
 
+        fn temp_folder(&self) -> String {
+            self.temp.clone().unwrap_or_else(|| temp_folder_of(self.os).into())
+        }
+
         fn uptime_ms(&self) -> std::io::Result<i64> {
             self.refused()?;
             Ok(self.uptime_ms)
@@ -941,18 +962,14 @@ mod tests {
 
     #[test]
     fn a_program_is_found_on_the_path_or_by_its_path() {
-        let exists = |p: &Path| {
-            let p = p.to_string_lossy().replace('\\', "/");
-            p == "/usr/bin/git" || p == "/work/tools/run.sh" || p.ends_with("/bin/git.exe")
-        };
-        let path = if cfg!(windows) { "C:/none;/usr/bin" } else { "/none:/usr/bin" };
-        if cfg!(windows) {
-            assert!(find_program("git", "/usr/bin", Path::new("/work"), exists).unwrap().ends_with("git.exe"));
-        } else {
-            assert_eq!(find_program("git", path, Path::new("/work"), exists).unwrap(), "/usr/bin/git");
-            assert_eq!(find_program("./tools/run.sh", path, Path::new("/work"), exists).unwrap(), "/work/tools/run.sh");
-        }
-        assert_eq!(find_program("nothing", path, Path::new("/work"), exists), None);
+        // (Found as on Linux, with no extensions and `:` between the PATH's folders, whichever computer runs the
+        // tests: 2026-12-10, it asked find_program, which reads this computer's, so on Windows it found /usr/bin/git
+        // where the test looked for git.exe)
+        let exists = |p: &Path| matches!(p.to_string_lossy().replace('\\', "/").as_str(), "/usr/bin/git" | "/work/tools/run.sh");
+        let found = |name: &str| find_with(name, "/none:/usr/bin", Path::new("/work"), &exists, &[String::new()], ':').map(|p| p.replace('\\', "/"));
+        assert_eq!(found("git").as_deref(), Some("/usr/bin/git"));
+        assert_eq!(found("./tools/run.sh").as_deref(), Some("/work/tools/run.sh"));
+        assert_eq!(found("nothing"), None);
     }
 
     /// On Windows a name with a dot that isn't a program's extension (python3.12) was tried only as it was, so
@@ -966,8 +983,11 @@ mod tests {
         assert_eq!(found("run").as_deref(), Some("C:/py/run.cmd"));
         assert_eq!(found("tool.exe").as_deref(), Some("C:/py/tool.exe"));
         // (Elsewhere a name is tried only as it is)
-        let unix = |p: &Path| p == Path::new("/bin/python3.12");
-        assert_eq!(find_with("python3.12", "/bin", Path::new("/"), &unix, &[String::new()], ':').as_deref(), Some("/bin/python3.12"));
+        // (Each folder is joined to the name as this computer joins its own paths, so the found path is read with
+        // either separator)
+        let unix = |p: &Path| p.to_string_lossy().replace('\\', "/") == "/bin/python3.12";
+        let found = find_with("python3.12", "/bin", Path::new("/"), &unix, &[String::new()], ':').map(|p| p.replace('\\', "/"));
+        assert_eq!(found.as_deref(), Some("/bin/python3.12"));
     }
 
     #[cfg(unix)]

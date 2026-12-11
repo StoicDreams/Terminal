@@ -23,6 +23,9 @@ pub enum MapKind {
     /// The `splat` command's words (its one key, Splat), which a command given it takes as arguments of their own:
     /// made by that command alone, so data shaped like one (JSON's `{"Splat": [...]}`) stays data
     Splat,
+    /// A regex match's Groups, by number and name: a collection PowerShell enumerates as its groups, so
+    /// `$results.Matches.Groups[1]` is the first match's group 1
+    Groups,
 }
 
 impl PartialEq for Map {
@@ -34,6 +37,11 @@ impl PartialEq for Map {
 impl Map {
     pub fn new() -> Self {
         Self(Vec::new(), MapKind::Object)
+    }
+
+    /// A regex match's groups (`MapKind::Groups`).
+    pub fn groups() -> Self {
+        Self(Vec::new(), MapKind::Groups)
     }
 
     /// A map of keys and values, as a map written `{a: 1}` is.
@@ -345,6 +353,8 @@ impl Value {
         match self {
             Value::List(items) => items,
             Value::Null => Vec::new(),
+            // (A match's groups go on as each group in PowerShell, as its GroupCollection does)
+            Value::Map(groups) if groups.1 == MapKind::Groups && powershell_text() => groups.0.into_iter().map(|(_, g)| g).collect(),
             other => vec![other],
         }
     }
@@ -416,6 +426,7 @@ impl Value {
                 if powershell_text() {
                     found = found.into_iter().flat_map(|v| match v {
                         Value::List(inner) => inner,
+                        Value::Map(groups) if groups.1 == MapKind::Groups => groups.0.into_iter().map(|(_, g)| g).collect(),
                         other => vec![other],
                     }).collect();
                 }

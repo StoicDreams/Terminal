@@ -43,18 +43,22 @@ pub fn popd(shell: &mut Shell, _call: Call, _out: &mut Out) -> Res<()> {
 }
 
 /// Whether a file is hidden: named with a leading dot on Linux and macOS, marked hidden on Windows (where a leading
-/// dot means nothing, as PowerShell's Get-ChildItem shows .gitignore there).
-fn is_hidden(path: &Path, name: &str) -> bool {
+/// dot means nothing, as PowerShell's Get-ChildItem shows .gitignore there). By the computer the shell runs on, not
+/// the one proxsh was built for (2026-12-10: a played Linux on Windows listed .hidden as a file to show).
+fn is_hidden(os: &str, path: &Path, name: &str) -> bool {
+    if os != "windows" {
+        return name.starts_with('.');
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        let _ = name;
         std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & 0x2 != 0)
     }
     #[cfg(not(windows))]
     {
+        // (Only Windows marks a file hidden)
         let _ = path;
-        name.starts_with('.')
+        false
     }
 }
 
@@ -81,14 +85,14 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             Err(_) if recurse && crate::value::powershell_text() && path.parent().is_some_and(Path::is_dir) => {
                 let (parent, leaf) = (path.parent().unwrap_or(&path).to_path_buf(), path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                 let mut below = Vec::new();
-                list_dir(&parent, "", 0, most_depth, args.has("all") || only_hidden, &mut below);
+                list_dir(shell.system.os(), &parent, "", 0, most_depth, args.has("all") || only_hidden, &mut below);
                 found.extend(below.into_iter().filter(|f| Path::new(&f.name).file_name().is_some_and(|n| crate::glob::matches(&leaf, &n.to_string_lossy(), true))));
                 continue;
             }
             Err(_) => return failed("ls", format!("{}: no such file or folder", value.to_text())),
         };
         if meta.is_dir() {
-            list_dir(&path, "", 0, most_depth, args.has("all") || only_hidden, &mut found);
+            list_dir(shell.system.os(), &path, "", 0, most_depth, args.has("all") || only_hidden, &mut found);
         } else {
             let file = FileInfo::read(&path, value.to_text()).map_err(|e| crate::shell::Flow::Fail(format!("ls: {e}")))?;
             found.push(file);
@@ -104,7 +108,7 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         if args.has("dirs") && file.kind != FileKind::Dir || args.has("files") && file.kind == FileKind::Dir {
             continue;
         }
-        if only_hidden && !is_hidden(&file.path, &short) {
+        if only_hidden && !is_hidden(shell.system.os(), &file.path, &short) {
             continue;
         }
         let value = if args.has("long") {
@@ -128,13 +132,13 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 }
 
 /// A folder's files, named from the folder first listed, with folders below to `most_depth`.
-fn list_dir(dir: &Path, prefix: &str, depth: usize, most_depth: usize, hidden: bool, found: &mut Vec<FileInfo>) {
+fn list_dir(os: &str, dir: &Path, prefix: &str, depth: usize, most_depth: usize, hidden: bool, found: &mut Vec<FileInfo>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort_by_key(|n| n.to_lowercase());
     let mut listed = Vec::new();
     for name in names {
-        if !hidden && is_hidden(&dir.join(&name), &name) {
+        if !hidden && is_hidden(os, &dir.join(&name), &name) {
             continue;
         }
         let path = dir.join(&name);
@@ -151,7 +155,7 @@ fn list_dir(dir: &Path, prefix: &str, depth: usize, most_depth: usize, hidden: b
         found.extend(listed.into_iter().map(|(file, ..)| file));
         if depth < most_depth {
             for (path, shown) in below {
-                list_dir(&path, &shown, depth + 1, most_depth, hidden, found);
+                list_dir(os, &path, &shown, depth + 1, most_depth, hidden, found);
             }
         }
         return;
@@ -159,7 +163,7 @@ fn list_dir(dir: &Path, prefix: &str, depth: usize, most_depth: usize, hidden: b
     for (file, path, shown, is_dir) in listed {
         found.push(file);
         if is_dir && depth < most_depth {
-            list_dir(&path, &shown, depth + 1, most_depth, hidden, found);
+            list_dir(os, &path, &shown, depth + 1, most_depth, hidden, found);
         }
     }
 }
@@ -254,9 +258,18 @@ pub fn save(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     result.or_else(|e| failed("save", format!("{}: {e}", file.to_text())))
 }
 
+/// Whether a path is `/dev/null`, which takes what's written and keeps nothing on every computer, as a redirect to
+/// it does (2026-12-10: `save /dev/null x` failed on Windows, which has no such file).
+fn is_null_device(path: &Path) -> bool {
+    path == Path::new("/dev/null")
+}
+
 /// Adds bytes to the end of a file, making it when it isn't there.
 pub(super) fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    if is_null_device(path) {
+        return Ok(());
+    }
     std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(bytes)
 }
 
@@ -270,6 +283,9 @@ pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// As `write_whole`, the new file's bytes written by `fill`.
 pub(super) fn write_whole_with(path: &Path, fill: &mut dyn FnMut(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if is_null_device(path) {
+        return Ok(());
+    }
     let target = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
         _ => path.to_path_buf(),
@@ -645,8 +661,7 @@ pub fn realpath(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 
 pub fn tempdir(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("tempdir", call.args, &call.bare, &["new"])?;
-    let from_env = ["TMPDIR", "TEMP", "TMP"].iter().find_map(|n| shell.env_var(n).filter(|v| !v.is_empty()).map(String::from));
-    let dir = from_env.unwrap_or_else(|| if shell.system.os() == "windows" { "C:\\Windows\\Temp".into() } else { "/tmp".into() });
+    let dir = shell.temp_folder();
     if !args.has("new") {
         shell.emit(out, Value::Str(dir));
         return Ok(());

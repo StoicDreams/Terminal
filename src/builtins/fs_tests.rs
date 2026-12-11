@@ -4,6 +4,8 @@ use crate::builtins::testkit::{fails, ok, run_on};
 use crate::system::played::Played;
 use crate::testing::{run, temp_dir};
 
+/// The separator of this computer's own paths, which real files' paths (the shell's folder, a file's) are written
+/// with.
 fn sep() -> char {
     std::path::MAIN_SEPARATOR
 }
@@ -64,6 +66,19 @@ fn ls_goes_as_deep_as_asked_shows_hidden_ones_alone_and_takes_several_paths() {
     );
     assert_eq!(err, "");
     assert_eq!(out, "a,a/b,y.txt,Z.txt\na,y.txt,Z.txt\n.env\n.env,a,y.txt,Z.txt\ny.txt,b\ny.txt,Z.txt\na,y.txt,Z.txt\n");
+}
+
+/// A file named with a leading dot was hidden by the rules of the computer proxsh was built for: a played Linux on
+/// Windows listed .env, and a played Windows on Linux hid it, where Windows hides only the files marked hidden.
+#[test]
+fn ls_hides_files_as_the_computer_it_plays_does() {
+    let dir = temp_dir("fs-ls-played-hidden");
+    std::fs::write(dir.join(".env"), "").unwrap();
+    std::fs::write(dir.join("a.txt"), "").unwrap();
+    let listed = |os: &'static str| run_on(&dir, Played { os, ..Played::default() }, "ls --name | join ,; ls --hidden --name | join ,").0;
+    assert_eq!(listed("linux"), "a.txt\n.env\n");
+    assert_eq!(listed("macos"), "a.txt\n.env\n");
+    assert_eq!(listed("windows"), ".env,a.txt\n\n");
 }
 
 #[test]
@@ -288,15 +303,14 @@ fn stat_gives_file_values_and_fails_for_one_not_there() {
 #[test]
 fn paths_are_joined_and_split() {
     let dir = temp_dir("fs-paths");
+    // (Joined and split as the played Linux writes paths, whichever computer runs the tests)
     let (out, _, _) = run(&dir, "join-path a b c.txt; basename a/b/c.txt; basename --stem a/c.tar.gz; basename --ext c.txt; dirname a/b/c.txt; dirname c.txt; tempdir");
-    let sep = sep();
-    assert_eq!(out, format!("a{sep}b{sep}c.txt\nc.txt\nc.tar\n.txt\na/b\n\n/tmp-for-tests\n"));
+    assert_eq!(out, "a/b/c.txt\nc.txt\nc.tar\n.txt\na/b\n\n/tmp-for-tests\n");
 }
 
 #[test]
 fn paths_take_lists_input_and_odd_shapes() {
-    let sep = sep();
-    assert_eq!(ok("join-path a /b \\\\c; join-path ([\"x\", \"y\"])"), format!("a{sep}b{sep}c\nx{sep}y\n"));
+    assert_eq!(ok("join-path a /b \\\\c; join-path ([\"x\", \"y\"])"), "a/b/c\nx/y\n");
     assert_eq!(
         ok("basename a/b/; basename --ext noext; basename --leafbase x.y; basename --extension x.y; [\"p/q\", \"r\\\\s\"] | basename; basename \"\""),
         "b\n\nx\n.y\nq\ns\n\n"
@@ -353,8 +367,8 @@ fn full_path_tidies_a_path_whether_or_not_it_exists() {
     let dir = temp_dir("fs-full");
     let (out, err, _) = run(&dir, "full-path a/../b/./c.txt; full-path --is-rooted x; full-path --root x; [\"q\"] | full-path");
     assert_eq!(err, "");
-    // (A relative path has no root, as [IO.Path]::GetPathRoot gives none)
-    assert_eq!(out, format!("{0}{1}b{1}c.txt\nfalse\n\n{0}{1}q\n", text(&dir), sep()));
+    // (A relative path has no root, as [IO.Path]::GetPathRoot gives none; joined as the played Linux joins paths)
+    assert_eq!(out, format!("{0}/b/c.txt\nfalse\n\n{0}/q\n", text(&dir)));
 }
 
 /// What a script prints on a played computer, wherever the tests run.
@@ -407,10 +421,9 @@ fn path_text_is_a_played_windows_computers_on_any_computer() {
 #[test]
 fn relative_path_goes_up_and_down_between_folders() {
     let dir = temp_dir("fs-relative");
-    let sep = sep();
     let (out, err, _) = run(&dir, &format!("relative-path a/b a/c/d.txt; relative-path a a; relative-path a a/b; relative-path {0}/x {0}/x/y", text(&dir)));
     assert_eq!(err, "");
-    assert_eq!(out, format!("..{sep}c{sep}d.txt\n.\nb\ny\n"));
+    assert_eq!(out, "../c/d.txt\n.\nb\ny\n");
     assert!(fails("relative-path a").contains("relative-path: needs a folder and a path"));
 }
 

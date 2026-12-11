@@ -1837,9 +1837,8 @@ fn files_opened_and_the_computer_restarted_run_the_computers_own_programs() {
     let path = |name: &str| crate::value::path_text(&dir.join(name));
     assert_eq!(opened, [vec![path("a.txt")], vec![path("b.txt")]]);
     let calls: Vec<String> = played.calls().iter().map(|s| format!("{} {}", s.program, s.args.join(" "))).collect();
-    // ($os is the computer the tests run on)
-    let expected = if cfg!(windows) { ["shutdown /r /t 0", "shutdown /s /t 0"] } else { ["shutdown -r now", "shutdown -P now"] };
-    assert_eq!(calls, expected);
+    // ($os is the played Linux, whichever computer runs the tests)
+    assert_eq!(calls, ["shutdown -r now", "shutdown -P now"]);
 }
 
 /// Select-Object -SkipLast leaves out the last items (2026-12-10: Task Proxy's list of Pester's tests, which takes

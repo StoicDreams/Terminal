@@ -305,6 +305,11 @@ impl Shell {
         self.env_var("HOME").or_else(|| self.env_var("USERPROFILE")).filter(|h| !h.is_empty()).map(PathBuf::from)
     }
 
+    /// The temporary folder: TMPDIR's, TEMP's or TMP's, else the computer's own.
+    pub fn temp_folder(&self) -> String {
+        ["TMPDIR", "TEMP", "TMP"].iter().find_map(|n| self.env_var(n).filter(|v| !v.is_empty()).map(String::from)).unwrap_or_else(|| self.system.temp_folder())
+    }
+
     /// A path as written, from the shell's folder, with `~` as home.
     pub fn path(&self, text: &str) -> PathBuf {
         // (A PowerShell script's `\` divides folders on every system, as PowerShell reads `.\` and `dir\file` on Linux

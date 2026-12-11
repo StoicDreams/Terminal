@@ -15,7 +15,7 @@ fn match_value(regex: &crate::regex::Regex, captures: Option<crate::regex::Captu
         map.insert("Value", Value::Str(String::new()));
         map.insert("Index", Value::Int(0));
         map.insert("Length", Value::Int(0));
-        map.insert("Groups", Value::Map(Map::new()));
+        map.insert("Groups", Value::Map(Map::groups()));
         return Value::Map(map);
     };
     let whole = captures.get(0).expect("a match has its whole");
@@ -24,7 +24,7 @@ fn match_value(regex: &crate::regex::Regex, captures: Option<crate::regex::Captu
     map.insert("Index", Value::Int(char_index(whole.start())));
     map.insert("Length", Value::Int(whole.as_str().chars().count() as i64));
     let names: Vec<Option<&str>> = regex.capture_names().collect();
-    let mut groups = Map::new();
+    let mut groups = Map::groups();
     for (i, group) in captures.iter().enumerate() {
         let mut g = Map::new();
         g.insert("Success", Value::Bool(group.is_some()));

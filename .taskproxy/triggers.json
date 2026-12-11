@@ -1,0 +1,18 @@
+{
+  "triggers": [
+    {
+      "id": "publish",
+      "name": "Publish",
+      "page": {
+        "page": "7c2e9a41-5b8d-4f60-a3e1-9d4b6f0c2a85",
+        "index": 2,
+        "text": "$ErrorActionPreference = 'Stop'\n# Cargo where rustup puts it, when it isn't on this script's PATH\n$cargoBin = Join-Path $HOME '.cargo/bin'\nif (-not (Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue) -and (Test-Path $cargoBin)) { $env:PATH = \"$cargoBin$([IO.Path]::PathSeparator)$env:PATH\" }\nGet-Command cargo -CommandType Application -ErrorAction Stop | Out-Null\n# The crate's version, as Cargo reads it\n$json = cargo metadata --no-deps --format-version 1\nif ($LASTEXITCODE -ne 0) { throw \"cargo metadata failed with exit code $LASTEXITCODE.\" }\n$package = ($json -join \"`n\" | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'proxsh' } | Select-Object -First 1\nif (-not $package) { throw 'There is no crate named proxsh in Cargo.toml.' }\n$version = $package.version\n# crates.io answers 404 for a version it doesn't have (and asks every client to name itself)\n$published = $true\ntry { Invoke-RestMethod \"https://crates.io/api/v1/crates/proxsh/$version\" -UserAgent 'proxsh-publish' | Out-Null }\ncatch {\n    if ($_.Exception.Response.StatusCode -ne 404) { throw \"Couldn't ask crates.io about proxsh $($version): $($_.Exception.Message)\" }\n    $published = $false\n}\nif ($published) {\n    Write-Host \"proxsh $version is already published.\" -ForegroundColor DarkGray\n    return\n}\nWrite-Host \"Publishing proxsh $version\" -ForegroundColor Cyan\ncargo publish -p proxsh\nif ($LASTEXITCODE -ne 0) { throw \"cargo publish failed with exit code $LASTEXITCODE; proxsh $version wasn't published.\" }\nWrite-Host \"Published proxsh $version.\" -ForegroundColor Green\n",
+        "count": 4,
+        "label": "Publishes the committed version of proxsh, for a trigger on commit. A version already on crates.io is passed over, so a commit that didn't increment the version publishes nothing, and running it again after a failure carries on. Cargo refuses to publish files that aren't committed, and the package records the commit it came from."
+      },
+      "git": [
+        "commit"
+      ]
+    }
+  ]
+}

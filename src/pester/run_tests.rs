@@ -123,10 +123,13 @@ fn the_results_read_as_pesters_do() {
     assert_eq!(err, "");
     let file = crate::value::path_text(&dir.join("Build.Tests.ps1"));
     let json = crate::json::write(&crate::value::Value::Str(file.clone()), false);
+    // (The trace is JSON text too, its path's `\` escaped as the file's is: 2026-12-10, it was put in as written, so
+    // a Windows path didn't match)
+    let trace = crate::json::write(&crate::value::Value::Str(format!("at <ScriptBlock>, {file}: line 4")), false);
     assert_eq!(
         out,
         format!(
-            "[{{\"file\":{json},\"line\":3,\"blocks\":[\"Build\",\"Zip\"],\"name\":\"writes it\",\"result\":\"Passed\",\"message\":null,\"trace\":null}},{{\"file\":{json},\"line\":4,\"blocks\":[\"Build\",\"Zip\"],\"name\":\"signs it\",\"result\":\"Failed\",\"message\":\"Expected 2, but got 1.\",\"trace\":\"at <ScriptBlock>, {file}: line 4\"}},{{\"file\":{json},\"line\":5,\"blocks\":[\"Build\",\"Zip\"],\"name\":\"later\",\"result\":\"Skipped\",\"message\":null,\"trace\":null}}]\nFailed 1 1 1 0 3\n"
+            "[{{\"file\":{json},\"line\":3,\"blocks\":[\"Build\",\"Zip\"],\"name\":\"writes it\",\"result\":\"Passed\",\"message\":null,\"trace\":null}},{{\"file\":{json},\"line\":4,\"blocks\":[\"Build\",\"Zip\"],\"name\":\"signs it\",\"result\":\"Failed\",\"message\":\"Expected 2, but got 1.\",\"trace\":{trace}}},{{\"file\":{json},\"line\":5,\"blocks\":[\"Build\",\"Zip\"],\"name\":\"later\",\"result\":\"Skipped\",\"message\":null,\"trace\":null}}]\nFailed 1 1 1 0 3\n"
         )
     );
 }

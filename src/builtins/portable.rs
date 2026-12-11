@@ -1454,7 +1454,7 @@ fn protect(bytes: &[u8], undo: bool) -> std::io::Result<Vec<u8>> {
     Ok(kept)
 }
 
-/// (Linux and macOS have no DPAPI: PowerShell keeps the text there as its UTF-16 bytes, as they are)
+/// (Only Windows has DPAPI: a played Windows elsewhere keeps the text as its UTF-16 bytes, as Linux and macOS do)
 #[cfg(not(windows))]
 fn protect(bytes: &[u8], _undo: bool) -> std::io::Result<Vec<u8>> {
     Ok(bytes.to_vec())
@@ -1468,13 +1468,16 @@ pub fn secure(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut rest = args.take_rest().into_iter();
     let action = rest.next().map(|a| a.to_text()).unwrap_or_default();
     let values = subjects(call.input, rest.collect());
+    // (Windows' DPAPI on Windows alone, by the computer the shell runs on, not the one proxsh was built for:
+    // 2026-12-10, a played Linux on Windows encrypted its text, where Linux keeps it as its bytes)
+    let dpapi = shell.system.os() == "windows";
     for value in values {
         let made = match action.as_str() {
             "new" => secure_string(&value.to_text()),
             "plain" => Value::Str(secret_of(&value)),
             "save" => {
                 let bytes: Vec<u8> = secret_of(&value).encode_utf16().flat_map(u16::to_le_bytes).collect();
-                let kept = protect(&bytes, false).or_else(|e| failed("secure", e))?;
+                let kept = if dpapi { protect(&bytes, false).or_else(|e| failed("secure", e))? } else { bytes };
                 Value::Str(kept.iter().map(|b| format!("{b:02x}")).collect())
             }
             "read" => {
@@ -1483,7 +1486,7 @@ pub fn secure(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 let Some(bytes) = bytes else {
                     return failed("secure", "Input string was not in a correct format.");
                 };
-                let plain = protect(&bytes, true).or_else(|_| failed("secure", "Key not valid for use in specified state."))?;
+                let plain = if dpapi { protect(&bytes, true).or_else(|_| failed("secure", "Key not valid for use in specified state."))? } else { bytes };
                 let units: Vec<u16> = plain.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                 secure_string(&String::from_utf16_lossy(&units))
             }
@@ -1622,8 +1625,7 @@ pub fn psdrive(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let provider = args.text("provider");
     let windows = shell.system.os() == "windows";
     let temp = {
-        let from_env = ["TMPDIR", "TEMP", "TMP"].iter().find_map(|n| shell.env_var(n).filter(|v| !v.is_empty()).map(String::from));
-        let dir = from_env.unwrap_or_else(|| if windows { "C:\\Windows\\Temp".into() } else { "/tmp".into() });
+        let dir = shell.temp_folder();
         let sep = if windows { '\\' } else { '/' };
         if dir.ends_with(sep) { dir } else { format!("{dir}{sep}") }
     };

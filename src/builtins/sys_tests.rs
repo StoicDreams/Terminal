@@ -55,7 +55,10 @@ fn which_needs_a_name_and_finds_functions_from_powershell_modules() {
     let dir = temp_dir("which-module");
     std::fs::create_dir_all(dir.join("modules/Tools")).unwrap();
     std::fs::write(dir.join("modules/Tools/Tools.psm1"), "function Get-Thing { 'thing' }\n").unwrap();
-    let (out, err, code) = run(&dir, &format!("export PSModulePath='{}'; which Get-Thing; which Get-Nothing", crate::value::path_text(&dir.join("modules"))));
+    // (On a played Windows, whose `;` between the PSModulePath's folders is in no folder's path here, where Linux's
+    // `:` is in each drive's on Windows)
+    let windows = Played { os: "windows", ..programs() };
+    let (out, err, code, _) = run_on(&dir, windows, &format!("export PSModulePath='{}'; which Get-Thing; which Get-Nothing", crate::value::path_text(&dir.join("modules"))));
     assert_eq!((out.as_str(), err.as_str(), code), ("Get-Thing\n", "", 1));
 }
 
@@ -288,14 +291,19 @@ fn ps_modules_lists_the_modules_on_the_powershell_module_path() {
     std::fs::create_dir_all(root.join("Empty")).unwrap();
     std::fs::write(root.join("loose.txt"), "").unwrap();
     let path = crate::value::path_text(&root);
-    let (out, err, code) = run(
+    // (On a played Windows, whose `;` between the PSModulePath's folders is in no folder's path here, where Linux's
+    // `:` is in each drive's on Windows; the manifest's path is this computer's own, as the folder's is)
+    let windows = Played { os: "windows", ..programs() };
+    let (out, err, code, _) = run_on(
         &dir,
-        &format!("export PSModulePath='{path}'; ps-modules | each {{ \"$($it.Name) $($it.Version) $(basename $it.ModuleBase)\" }}; ps-modules be* | get Name; ps-modules --loaded | count; (ps-modules Alpha)[0].Path == (join-path ((ps-modules Alpha)[0].ModuleBase) Alpha.psd1)"),
+        windows,
+        &format!("export PSModulePath='{path}'; ps-modules | each {{ \"$($it.Name) $($it.Version) $(basename $it.ModuleBase)\" }}; ps-modules be* | get Name; ps-modules --loaded | count; (ps-modules Alpha)[0].Path"),
     );
     assert_eq!(err, "");
     // (Built with Pester's runner, Pester is listed as a module of its own)
     let pester = if cfg!(feature = "pester") { "Pester 6.3.0 (built into proxsh)\n" } else { "" };
-    assert_eq!((out.as_str(), code), (format!("Alpha 2.1.0 2.1.0\nAlpha 1.0.0 1.0.0\nBeta 3.2.1 Beta\nGamma 0.0 Gamma\n{pester}Beta\n0\ntrue\n").as_str(), 0));
+    let manifest = crate::value::path_text(&root.join("Alpha").join("2.1.0").join("Alpha.psd1"));
+    assert_eq!((out.as_str(), code), (format!("Alpha 2.1.0 2.1.0\nAlpha 1.0.0 1.0.0\nBeta 3.2.1 Beta\nGamma 0.0 Gamma\n{pester}Beta\n0\n{manifest}\n").as_str(), 0));
 }
 
 #[test]
