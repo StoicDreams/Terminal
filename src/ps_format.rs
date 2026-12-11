@@ -16,10 +16,14 @@ pub struct Formatting {
     pub pending_blank: bool,
     /// Dates as .NET writes them on Windows (the shell sets it from the computer it runs on before each value)
     pub windows: bool,
+    /// The screen's width in characters (the shell sets it before each value: its terminal's, else 80, as
+    /// PowerShell's when its output isn't a terminal); 0 is 80
+    pub width: usize,
 }
 
 enum View {
-    Table { columns: Vec<String>, widths: Vec<usize>, right: Vec<bool> },
+    /// `of`: the type of the objects the table is of
+    Table { columns: Vec<String>, widths: Vec<usize>, right: Vec<bool>, of: &'static str },
     List,
     /// Format-Hex's rows, under the label of the bytes they show
     Hex(String),
@@ -42,10 +46,15 @@ fn hex_row(value: &Value) -> String {
 
 /// A cell's text, as PowerShell shows it in a table or list.
 fn cell(value: &Value) -> String {
+    // (A list holding itself shows once, as PowerShell's cell does past its depth)
+    let Some(_walking) = crate::value::walk_into("cell", value) else { return "...".into() };
     match value {
         Value::Null => String::new(),
-        Value::List(items) => format!("{{{}}}", items.iter().map(cell).collect::<Vec<_>>().join(", ")),
-        Value::Map(map) if matches!(map.get("ToString"), Some(Value::Str(_))) => value.to_text(),
+        Value::List(items) => format!("{{{}}}", items.borrow().iter().map(cell).collect::<Vec<_>>().join(", ")),
+        Value::Map(map) if matches!(map.borrow().get("ToString"), Some(Value::Str(_))) => value.to_text(),
+        // (A hashtable as its entries, an object as its fields, as PowerShell's cells show them)
+        Value::Map(map) if map.borrow().1.is_table() => format!("{{{}}}", map.borrow().0.iter().map(|(k, v)| format!("[{k}, {}]", v.member_text())).collect::<Vec<_>>().join(", ")),
+        Value::Map(_) if crate::value::powershell_text() => value.to_text(),
         Value::Map(_) => "@{...}".to_string(),
         other => other.to_text(),
     }
@@ -113,12 +122,70 @@ fn dash_row(columns: &[String], widths: &[usize], right: &[bool], plain: bool) -
 }
 
 /// Lines of `Name : value`, the names padded to the longest (and in PowerShell's colors).
-fn list(fields: &[(String, String)], plain: bool) -> Vec<String> {
+fn list(fields: &[(String, String)], plain: bool, screen: usize) -> Vec<String> {
     let width = fields.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
-    fields
-        .iter()
-        .map(|(n, v)| if plain { format!("{} : {v}", pad(n, width, false)) } else { format!("{HEADER}{} : {RESET}{v}", pad(n, width, false)) })
-        .collect()
+    // (A value too long for the screen goes on under itself, as PowerShell wraps it: its lines each wrapped at the
+    // screen's width less one, by words, a word too long for a line cut)
+    let indent = width + 3;
+    let room = screen.saturating_sub(1).saturating_sub(indent).max(1);
+    let mut lines = Vec::new();
+    for (n, v) in fields {
+        let label = if plain { format!("{} : ", pad(n, width, false)) } else { format!("{HEADER}{} : {RESET}", pad(n, width, false)) };
+        let mut wrapped = v.split('\n').flat_map(|line| wrap(line, room)).collect::<Vec<_>>().into_iter();
+        lines.push(format!("{label}{}", wrapped.next().unwrap_or_default()));
+        lines.extend(wrapped.map(|more| format!("{}{more}", " ".repeat(indent))));
+    }
+    lines
+}
+
+/// A line wrapped into pieces of at most `room` characters, as PowerShell wraps a list's value: whole words (each
+/// with the spaces after it) where they fit, a word longer than a line filling the line it starts on and going on.
+fn wrap(line: &str, room: usize) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for c in line.chars() {
+        match words.last_mut() {
+            // (A word takes the spaces after it, and a new word starts after them)
+            Some(word) if !(c != ' ' && word.ends_with(' ')) => word.push(c),
+            _ => words.push(c.to_string()),
+        }
+    }
+    let mut pieces = vec![String::new()];
+    for word in words {
+        let used = pieces.last().map_or(0, |p| p.chars().count());
+        let size = word.chars().count();
+        if used + size <= room {
+            pieces.last_mut().expect("one").push_str(&word);
+            continue;
+        }
+        if size <= room {
+            pieces.push(word);
+            continue;
+        }
+        // (Longer than a line: the line it's on filled, then the rest in lines of their own)
+        let mut rest: Vec<char> = word.chars().collect();
+        let mut free = room - used;
+        while !rest.is_empty() {
+            if free == 0 {
+                pieces.push(String::new());
+                free = room;
+            }
+            let take = free.min(rest.len());
+            pieces.last_mut().expect("one").extend(rest.drain(..take));
+            free -= take;
+        }
+    }
+    pieces
+}
+
+/// A table's row cut to the screen's width less one, ending in `…`, as PowerShell cuts a row too long for its screen.
+fn cut(line: String, screen: usize) -> String {
+    let most = screen.saturating_sub(1).max(1);
+    if line.chars().count() <= most {
+        return line;
+    }
+    let mut kept: String = line.chars().take(most - 1).collect();
+    kept.push('…');
+    kept
 }
 
 const SPAN_FIELDS: [&str; 11] = ["Days", "Hours", "Minutes", "Seconds", "Milliseconds", "Ticks", "TotalDays", "TotalHours", "TotalMinutes", "TotalSeconds", "TotalMilliseconds"];
@@ -131,7 +198,7 @@ pub const VIEW_KEYS: [&str; 3] = ["ToString", "PSView", "Secret"];
 /// A value's fields as an object shows them, in order: a record's own, a version's numbers, a length of time's parts.
 fn fields_of(value: &Value) -> Vec<(String, Value)> {
     match value {
-        Value::Map(map) => map.0.iter().filter(|(k, _)| !VIEW_KEYS.contains(&k.as_str())).cloned().collect(),
+        Value::Map(map) => map.borrow().0.iter().filter(|(k, _)| !VIEW_KEYS.contains(&k.as_str())).cloned().collect(),
         Value::Version(numbers) => ["Major", "Minor", "Build", "Revision"]
             .iter()
             .enumerate()
@@ -139,6 +206,19 @@ fn fields_of(value: &Value) -> Vec<(String, Value)> {
             .collect(),
         Value::Span(_) => SPAN_FIELDS.iter().map(|n| (n.to_string(), value.field(n).unwrap_or(Value::Null))).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The type of an object shown in a table, so one of another type is shown otherwise: a hashtable's entry, or the
+/// .NET type a value stands for.
+fn type_of(value: &Value, entry: bool) -> &'static str {
+    match value {
+        _ if entry => "System.Collections.DictionaryEntry",
+        Value::Map(map) => map.borrow().1.type_name(),
+        Value::Version(_) => "System.Version",
+        Value::Span(_) => "System.TimeSpan",
+        Value::Date(_) => "System.DateTime",
+        _ => "System.Object",
     }
 }
 
@@ -156,13 +236,21 @@ pub fn long_date(date: &crate::clock::Date, windows: bool) -> String {
 }
 
 impl Formatting {
+    /// The screen's width.
+    fn screen(&self) -> usize {
+        if self.width == 0 { 80 } else { self.width }
+    }
+
     /// The lines a value shows as, given what's already on the screen.
     pub fn lines(&mut self, value: &Value) -> Vec<String> {
+        // (A list holding itself puts its items out once)
+        let Some(_walking) = crate::value::walk_into("format", value) else { return Vec::new() };
         match value {
-            Value::List(items) => items.iter().flat_map(|item| self.lines(item)).collect(),
+            Value::List(items) => items.borrow().iter().flat_map(|item| self.lines(item)).collect(),
             Value::Null => Vec::new(),
             // (A hashtable put out is its entries, each with its Name and Value)
-            Value::Map(map) if map.1 == MapKind::Table => map
+            Value::Map(map) if map.borrow().1.is_table() => map
+                .borrow()
                 .0
                 .iter()
                 .flat_map(|(k, v)| {
@@ -170,14 +258,14 @@ impl Formatting {
                     entry.insert("Name", Value::Str(k.clone()));
                     entry.insert("Value", v.clone());
                     entry.insert("Key", Value::Str(k.clone()));
-                    self.object(&Value::Map(entry), true)
+                    self.object(&Value::map(entry), true)
                 })
                 .collect(),
             // (An object shown as its text, as a SecureString is)
-            Value::Map(map) if matches!(map.get("PSView"), Some(Value::Str(v)) if v == "text") => vec![value.to_text()],
-            Value::Map(map) if matches!(map.get("PSView"), Some(Value::Str(v)) if v == "hex") => {
+            Value::Map(map) if matches!(map.borrow().get("PSView"), Some(Value::Str(v)) if v == "text") => vec![value.to_text()],
+            Value::Map(map) if matches!(map.borrow().get("PSView"), Some(Value::Str(v)) if v == "hex") => {
                 self.pending_blank = true;
-                let label = map.get("Label").map(Value::to_text).unwrap_or_default();
+                let label = map.borrow().get("Label").map(Value::to_text).unwrap_or_default();
                 let mut lines = Vec::new();
                 // (Each label's rows under a header of its own, as PowerShell groups them)
                 if !matches!(&self.view, Some(View::Hex(l)) if *l == label) {
@@ -194,9 +282,9 @@ impl Formatting {
                 lines.push(hex_row(value));
                 lines
             }
-            Value::Map(map) if matches!(map.get("PSView"), Some(Value::Str(v)) if v == "ping") => {
+            Value::Map(map) if matches!(map.borrow().get("PSView"), Some(Value::Str(v)) if v == "ping") => {
                 self.pending_blank = true;
-                let destination = map.get("Destination").map(Value::to_text).unwrap_or_default();
+                let destination = map.borrow().get("Destination").map(Value::to_text).unwrap_or_default();
                 let mut lines = Vec::new();
                 if !matches!(&self.view, Some(View::Ping(d)) if *d == destination) {
                     lines.extend([
@@ -227,6 +315,18 @@ impl Formatting {
     fn object(&mut self, value: &Value, entry: bool) -> Vec<String> {
         self.pending_blank = true;
         let mut lines = Vec::new();
+        // (An object of another type than a type's own table (a hashtable's entries, a version ...) is shown as a list
+        // between its rows, as PowerShell shows it; a table of objects made in the script shows any object as a row)
+        if let Some(View::Table { of, .. }) = &self.view
+            && *of != MapKind::Object.type_name()
+            && *of != type_of(value, entry)
+        {
+            let fields: Vec<(String, String)> = fields_of(value).iter().map(|(n, v)| (n.clone(), cell(v))).collect();
+            lines.push(String::new());
+            lines.extend(list(&fields, self.plain, self.screen()));
+            lines.push(String::new());
+            return lines;
+        }
         if matches!(self.view, Some(View::Hex(_) | View::Ping(_))) {
             self.view = None;
             lines.push(String::new());
@@ -234,27 +334,27 @@ impl Formatting {
         if self.view.is_none() {
             let fields = fields_of(value);
             let view = match value {
-                Value::Map(map) => map.get("PSView").cloned(),
+                Value::Map(map) => map.borrow().get("PSView").cloned(),
                 _ => None,
             };
             if let Some(Value::List(widths)) = view {
                 // (A type's own table, its columns as wide as its format data says: a negative width is a column
                 // aligned right)
                 // (A width of 0 is the last column's, unpadded: the fields after it aren't shown)
-                let shown = widths.iter().position(|w| w.as_int() == Some(0)).map_or(fields.len(), |at| at + 1);
+                let shown = widths.borrow().iter().position(|w| w.as_int() == Some(0)).map_or(fields.len(), |at| at + 1);
                 let columns: Vec<String> = fields.iter().take(shown).map(|(n, _)| n.clone()).collect();
-                let given: Vec<i64> = columns.iter().enumerate().map(|(i, c)| widths.get(i).and_then(Value::as_int).unwrap_or(c.chars().count() as i64)).collect();
+                let given: Vec<i64> = columns.iter().enumerate().map(|(i, c)| widths.borrow().get(i).and_then(Value::as_int).unwrap_or(c.chars().count() as i64)).collect();
                 let right: Vec<bool> = given.iter().map(|w| *w < 0).collect();
                 // (A map read from data may carry a PSView too: no column is wider than a screen could show)
                 let widths: Vec<usize> = given.iter().map(|w| w.unsigned_abs().min(MOST_WIDTH) as usize).collect();
                 lines.extend([String::new(), header_row(&columns, &widths, &right, self.plain), dash_row(&columns, &widths, &right, self.plain)]);
-                self.view = Some(View::Table { columns, widths, right });
+                self.view = Some(View::Table { columns, widths, right, of: type_of(value, entry) });
             } else if entry || matches!(view, Some(Value::Str(ref v)) if v == "entry") {
                 // (A hashtable's view: Name and Value, the names in a column of 30)
                 let columns = vec!["Name".to_string(), "Value".to_string()];
                 let (widths, right) = (vec![30, 5], vec![false, false]);
                 lines.extend([String::new(), header_row(&columns, &widths, &right, self.plain), dash_row(&columns, &widths, &right, self.plain)]);
-                self.view = Some(View::Table { columns, widths, right });
+                self.view = Some(View::Table { columns, widths, right, of: type_of(value, entry) });
             } else if fields.len() >= 5 || matches!(value, Value::Span(_)) {
                 // (A list's first object has a line before it; each ends with one, as PowerShell's do)
                 lines.push(String::new());
@@ -271,17 +371,18 @@ impl Formatting {
                 lines.push(String::new());
                 lines.push(header_row(&columns, &widths, &right, self.plain));
                 lines.push(dash_row(&columns, &widths, &right, self.plain));
-                self.view = Some(View::Table { columns, widths, right });
+                self.view = Some(View::Table { columns, widths, right, of: type_of(value, entry) });
             }
         }
+        let screen = self.screen();
         match self.view.as_ref().expect("chosen above") {
-            View::Table { columns, widths, right } => {
+            View::Table { columns, widths, right, .. } => {
                 let cells: Vec<String> = columns.iter().map(|c| cell(&field_named(value, c))).collect();
-                lines.push(row(&cells, widths, right));
+                lines.push(cut(row(&cells, widths, right), screen));
             }
             View::List => {
                 let fields: Vec<(String, String)> = fields_of(value).iter().map(|(n, v)| (n.clone(), cell(v))).collect();
-                lines.extend(list(&fields, self.plain));
+                lines.extend(list(&fields, self.plain, screen));
                 lines.push(String::new());
                 self.pending_blank = false;
             }
@@ -300,7 +401,7 @@ mod tests {
         for (k, v) in fields {
             map.insert(*k, v.clone());
         }
-        Value::Map(map)
+        Value::map(map)
     }
 
     #[test]
@@ -315,14 +416,14 @@ mod tests {
         assert_eq!(f.lines(&Value::from("between")), ["between"]);
         let mut table = Map::table();
         table.insert("key", Value::Int(1));
-        assert_eq!(f.lines(&Value::Map(table.clone())), ["key      "]);
+        assert_eq!(f.lines(&Value::map(table.clone())), ["key      "]);
         assert_eq!(f.lines(&Value::Version(vec![1, 2, 3])), ["         "]);
         assert!(f.pending_blank);
         let mixed = object(&[("Name", Value::from("a")), ("Size", Value::Float(3.5)), ("Ok", Value::Bool(true)), ("Missing", Value::Null)]);
         assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&mixed), ["", "Name Size   Ok Missing", "---- ----   -- -------", "a     3.5 True "]);
         let five = object(&[("A", Value::Int(1)), ("B", Value::Int(2)), ("C", Value::Int(3)), ("D", Value::Int(4)), ("Eee", Value::from("five"))]);
         assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&five), ["", "A   : 1", "B   : 2", "C   : 3", "D   : 4", "Eee : five", ""]);
-        assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&Value::Map(table)), ["", "Name                           Value", "----                           -----", "key                            1"]);
+        assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&Value::map(table)), ["", "Name                           Value", "----                           -----", "key                            1"]);
         assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&Value::Version(vec![1, 2, 3])), ["", "Major  Minor  Build  Revision", "-----  -----  -----  --------", "1      2      3      -1"]);
         crate::value::set_powershell_text(was);
     }
@@ -335,7 +436,7 @@ mod tests {
         let mut on_windows = Formatting { plain: true, windows: true, ..Default::default() };
         assert_eq!(on_windows.lines(&date), ["", "Thursday, March 5, 2026 2:07:09 PM"]);
         let mut f = Formatting { plain: true, ..Default::default() };
-        assert_eq!(f.lines(&Value::List(vec![Value::Null, date.clone()])), ["", "Thursday, March 5, 2026 2:07:09\u{202f}PM"]);
+        assert_eq!(f.lines(&Value::list(vec![Value::Null, date.clone()])), ["", "Thursday, March 5, 2026 2:07:09\u{202f}PM"]);
         let span = f.lines(&Value::Span(93_784.5));
         assert_eq!(span[..7], ["", "Days              : 1", "Hours             : 2", "Minutes           : 3", "Seconds           : 4", "Milliseconds      : 500", "Ticks             : 937845000000"]);
         assert_eq!(span[10..], ["TotalSeconds      : 93784.5", "TotalMilliseconds : 93784500", ""]);
@@ -343,8 +444,8 @@ mod tests {
         assert_eq!(f.lines(&date), ["".to_string()]);
         let mut inner = Map::new();
         inner.insert("x", Value::Int(1));
-        let cells = object(&[("Tags", Value::List(vec![Value::from("a"), Value::Int(2)])), ("Inner", Value::Map(inner))]);
-        assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&cells), ["", "Tags   Inner", "----   -----", "{a, 2} @{...}"]);
+        let cells = object(&[("Tags", Value::list(vec![Value::from("a"), Value::Int(2)])), ("Inner", Value::map(inner))]);
+        assert_eq!(Formatting { plain: true, ..Default::default() }.lines(&cells), ["", "Tags   Inner", "----   -----", "{a, 2} @{x=1}"]);
         let mut table = Formatting { plain: true, ..Default::default() };
         table.lines(&object(&[("Year", Value::Int(1))]));
         assert_eq!(table.lines(&date), ["2026"]);
@@ -365,11 +466,11 @@ mod view_tests {
         for (k, v) in fields {
             map.insert(*k, v.clone());
         }
-        Value::Map(map)
+        Value::map(map)
     }
 
     fn widths(list: &[i64]) -> Value {
-        Value::List(list.iter().map(|w| Value::Int(*w)).collect())
+        Value::list(list.iter().map(|w| Value::Int(*w)).collect())
     }
 
     #[test]
@@ -407,7 +508,7 @@ mod view_tests {
     fn hex_rows_are_shown_under_their_label() {
         let was = crate::value::set_powershell_text(true);
         let row = |offset: i64, bytes: &[i64], ascii: &str, label: &str| {
-            object(&[("Offset", Value::Int(offset)), ("Bytes", Value::List(bytes.iter().map(|b| Value::Int(*b)).collect())), ("Ascii", Value::from(ascii)), ("Label", Value::from(label)), ("PSView", Value::from("hex"))])
+            object(&[("Offset", Value::Int(offset)), ("Bytes", Value::list(bytes.iter().map(|b| Value::Int(*b)).collect())), ("Ascii", Value::from(ascii)), ("Label", Value::from(label)), ("PSView", Value::from("hex"))])
         };
         let mut f = plain();
         let mut lines = f.lines(&row(0, &[104, 101, 108, 108, 111], "hello", "/x/f.bin"));
@@ -467,7 +568,7 @@ mod color_tests {
         map.insert("N", Value::Int(1));
         map.insert("Ok", Value::Bool(true));
         let was = crate::value::set_powershell_text(true);
-        let lines = Formatting::default().lines(&Value::Map(map));
+        let lines = Formatting::default().lines(&Value::map(map));
         crate::value::set_powershell_text(was);
         assert_eq!(lines, ["", "\x1b[32;1mN\x1b[0m\x1b[32;1m   Ok\x1b[0m", "\x1b[32;1m-\x1b[0m \x1b[32;1m  --\x1b[0m", "1 True"]);
     }

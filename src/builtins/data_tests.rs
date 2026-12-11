@@ -247,7 +247,11 @@ fn is_type_knows_powershells_types() {
         ("([1, 255])", "byte[]", true),
         ("([1, 256])", "byte[]", false),
         ("{a: 1}", "hashtable", true),
-        ("{a: 1}", "pscustomobject", true),
+        // (A hashtable isn't an object, as PowerShell's @{} isn't a [pscustomobject]; one made an object is)
+        ("{a: 1}", "pscustomobject", false),
+        ("(object {a: 1})", "pscustomobject", true),
+        ("(list --of 'System.Collections.Generic.List`1[System.Int32]')", "System.Collections.Generic.List[int]", true),
+        ("(list --of 'System.Collections.Generic.List`1[System.Int32]')", "array", false),
         ("(date)", "datetime", true),
         ("(span)", "timespan", true),
         ("(version 1.2)", "version", true),
@@ -387,4 +391,18 @@ fn dates_moved_or_set_out_of_range_fail() {
         assert!(error.contains("outside the years 1 to 9999") || error.contains("out of its range"), "{script}: {error}");
     }
     assert_eq!(ok("(date-add --days 1 (date --parse '2026-01-01')).Day"), "2\n");
+}
+
+/// `var-set` with keys after the name changes that part of the variable, as `let name.key[0]` names it; `=` with a
+/// list puts its items in place of the ones there.
+#[test]
+fn var_set_changes_a_part_of_a_variable_named_by_its_keys() {
+    assert_eq!(out("let m = {k: [1], n: {v: 1}}\nvar-set m \"k\" += ([2])\nvar-set m \"n\" \"v\" = 5\nvar-set m \"k\" 0 = 7\n$m.k | join ,\n$m.n.v\nvar-set m \"k\" = ([4])\n$m.k | join ,"), "7,2\n5\n4\n");
+    assert!(fails("let m = {k: 1}\nvar-set m \"k\" 0 = 2").contains("can't set a part of a int"));
+}
+
+/// `clone` gives a new list or map holding the same items, as .NET's Clone does, and other values as they are.
+#[test]
+fn clone_copies_a_list_or_map() {
+    assert_eq!(out("let l = [1, 2]\nlet c = (clone $l)\nlet c += [3]\n$c | join ,\nclone {a: 1} | to-json --compress\nclone \"text\"\n[5] | clone | join ,"), "1,2,3\n{\"a\":1}\ntext\n5\n");
 }

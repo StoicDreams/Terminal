@@ -43,7 +43,7 @@ fn a_short_flag_taking_a_value_needs_one_attached_or_after_it() {
 #[test]
 fn a_flag_taking_many_keeps_each_value_given_and_others_the_last() {
     let args = Args::parse("fetch", vec![s("-H"), s("A: 1"), s("--header=B: 2"), s("-HC: 3"), s("-o"), s("x"), s("-o"), s("y")], &[], &["H|header=*", "o|out="]).unwrap();
-    assert_eq!(args.value("header").unwrap(), &Value::List(vec![s("A: 1"), s("B: 2"), s("C: 3")]));
+    assert_eq!(args.value("header").unwrap(), &Value::list(vec![s("A: 1"), s("B: 2"), s("C: 3")]));
     assert_eq!(args.text("out").unwrap(), "y");
 }
 
@@ -119,7 +119,7 @@ fn many_regular_expressions_are_kept_and_still_found() {
 #[test]
 fn subjects_and_paths_of_values() {
     assert_eq!(subjects(Some(vec![s("in")]), vec![]), vec![s("in")]);
-    assert_eq!(subjects(Some(vec![s("in")]), vec![Value::List(vec![s("a"), s("b")])]), vec![s("a"), s("b")]);
+    assert_eq!(subjects(Some(vec![s("in")]), vec![Value::list(vec![s("a"), s("b")])]), vec![s("a"), s("b")]);
     assert!(subjects(None, vec![]).is_empty());
 }
 

@@ -3,7 +3,7 @@
 
 use super::{Args, Call, failed, path_of, subjects};
 use crate::shell::{Flow, Out, Res, Shell};
-use crate::value::{Map, Value, equals};
+use crate::value::{Map, Value};
 use std::cell::Cell;
 
 /// A regex match as .NET's Match reads: Success, Value, Index, Length and its Groups (by number and name).
@@ -15,8 +15,8 @@ fn match_value(regex: &crate::regex::Regex, captures: Option<crate::regex::Captu
         map.insert("Value", Value::Str(String::new()));
         map.insert("Index", Value::Int(0));
         map.insert("Length", Value::Int(0));
-        map.insert("Groups", Value::Map(Map::groups()));
-        return Value::Map(map);
+        map.insert("Groups", Value::map(Map::groups()));
+        return Value::map(map);
     };
     let whole = captures.get(0).expect("a match has its whole");
     map.insert("Success", Value::Bool(true));
@@ -33,10 +33,10 @@ fn match_value(regex: &crate::regex::Regex, captures: Option<crate::regex::Captu
         g.insert("Length", Value::Int(group.map(|m| m.as_str().chars().count() as i64).unwrap_or(0)));
         let name = names.get(i).copied().flatten().map(str::to_string).unwrap_or_else(|| i.to_string());
         g.insert("Name", Value::Str(name.clone()));
-        groups.insert(name, Value::Map(g));
+        groups.insert(name, Value::map(g));
     }
-    map.insert("Groups", Value::Map(groups));
-    Value::Map(map)
+    map.insert("Groups", Value::map(groups));
+    Value::map(map)
 }
 
 fn pattern_of(args: &Args, pattern: &str) -> String {
@@ -56,7 +56,7 @@ pub fn regex_match(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let text = subject.to_text();
         if args.has("all") {
             let all: Vec<Value> = regex.captures_all(&text).map_err(|e| Flow::Fail(format!("regex-match: {e}")))?.into_iter().map(|c| match_value(&regex, Some(c), &text)).collect();
-            shell.emit(out, Value::List(all));
+            shell.emit(out, Value::list(all));
         } else {
             let found = regex.captures(&text).map_err(|e| Flow::Fail(format!("regex-match: {e}")))?;
             shell.emit(out, match_value(&regex, found, &text));
@@ -152,8 +152,8 @@ pub fn match_lines(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             map.insert("Path", Value::Str(path.clone()));
             map.insert("Filename", Value::Str(path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string()));
             map.insert("Pattern", Value::Str(pattern));
-            map.insert("Matches", Value::List(matches));
-            shell.emit(out, Value::Map(map));
+            map.insert("Matches", Value::list(matches));
+            shell.emit(out, Value::map(map));
             if args.has("first") {
                 break 'all;
             }
@@ -256,13 +256,13 @@ pub fn random(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 /// The bytes a value stands for: a list of numbers as bytes, anything else as its text in UTF-8.
 fn bytes_of(value: &Value) -> Vec<u8> {
     match value {
-        Value::List(items) if items.iter().all(|i| matches!(i, Value::Int(_))) => items.iter().filter_map(Value::as_int).map(|n| n as u8).collect(),
+        Value::List(items) if items.borrow().iter().all(|i| matches!(i, Value::Int(_))) => items.borrow().iter().filter_map(Value::as_int).map(|n| n as u8).collect(),
         other => other.to_text().into_bytes(),
     }
 }
 
 fn byte_list(bytes: &[u8]) -> Value {
-    Value::List(bytes.iter().map(|b| Value::Int(i64::from(*b))).collect())
+    Value::list(bytes.iter().map(|b| Value::Int(i64::from(*b))).collect())
 }
 
 /// `hash [-a sha256] [--file] [--bytes] [values]`: Get-FileHash ({Algorithm, Hash, Path}) with --file, else the
@@ -274,7 +274,7 @@ pub fn hash(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let values: Vec<Value> = match call.input {
         Some(items) if args.rest.is_empty() => {
             // (Bytes piped one at a time are one value)
-            if !args.has("file") && items.iter().all(|i| matches!(i, Value::Int(_))) { vec![Value::List(items)] } else { items }
+            if !args.has("file") && items.iter().all(|i| matches!(i, Value::Int(_))) { vec![Value::list(items)] } else { items }
         }
         _ => args.rest.clone(),
     };
@@ -307,7 +307,7 @@ pub fn hash(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             map.insert("Algorithm", Value::Str(algorithm.clone()));
             map.insert("Hash", Value::Str(crate::hash::hex(&digest, true)));
             map.insert("Path", Value::Str(path));
-            shell.emit(out, Value::Map(map));
+            shell.emit(out, Value::map(map));
         } else {
             shell.emit(out, Value::Str(crate::hash::hex(&digest, true)));
         }
@@ -321,7 +321,7 @@ pub fn base64(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let value = match (call.input, args.rest.first()) {
         (_, Some(v)) => v.clone(),
         (Some(items), None) if items.len() == 1 => items.into_iter().next().expect("one"),
-        (Some(items), None) => Value::List(items),
+        (Some(items), None) => Value::list(items),
         (None, None) => return failed("base64", "needs a value"),
     };
     if args.has("decode") {
@@ -340,7 +340,7 @@ pub fn bytes(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     // (A whole number's bytes, least first, as .NET's BitConverter gives them on these computers, and back)
     let size = if args.has("int32") { Some(4) } else if args.has("int64") { Some(8) } else { None };
     if let Some(size) = size {
-        let value = args.rest.first().cloned().or_else(|| call.input.clone().map(Value::List)).unwrap_or(Value::Null);
+        let value = args.rest.first().cloned().or_else(|| call.input.clone().map(Value::list)).unwrap_or(Value::Null);
         if args.has("decode") {
             let data = bytes_of(&value);
             let mut buffer = [0u8; 8];
@@ -359,7 +359,7 @@ pub fn bytes(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let encoding = args.text("encoding").unwrap_or_else(|| "utf8".into()).to_lowercase().replace('-', "");
     let value = match (call.input, args.rest.first()) {
         (_, Some(v)) => v.clone(),
-        (Some(items), None) => Value::List(items),
+        (Some(items), None) => Value::list(items),
         (None, None) => return failed("bytes", "needs a value"),
     };
     if args.has("decode") {
@@ -427,7 +427,8 @@ pub fn url_decode(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     Ok(())
 }
 
-/// The list in a variable, named by the first argument, and the rest of the arguments.
+/// The list in a variable, named by the first argument, and the rest of the arguments. The changed list is put back
+/// with `change_var`, in place of the items there, so every copy holding the collection sees the change.
 fn var_list(shell: &Shell, name: &str, args: &[Value]) -> Res<(String, Vec<Value>)> {
     let Some(var) = args.first().map(Value::to_text) else { return failed(name, "needs a variable's name") };
     let var = var.trim_start_matches('$').to_string();
@@ -435,16 +436,18 @@ fn var_list(shell: &Shell, name: &str, args: &[Value]) -> Res<(String, Vec<Value
     Ok((var, list))
 }
 
-/// `var-set name = value`, `var-set name += value`: sets the variable where it is, or adds to it, changing a list in
-/// place, as a .NET collection's Add, Clear and the like change it for every scope holding it.
+/// `var-set name [keys...] = value`, `var-set name [keys...] += value`: sets the variable where it is (or its part
+/// the keys and indexes name, as `$name.key[0]`), or adds to it, changing a list or map in place, as a .NET
+/// collection's Add, Clear and the like change it for every scope holding it; `=` with a list or map puts its items
+/// in place of the ones there.
 pub fn var_set(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let [name, op, value] = call.args.as_slice() else { return failed("var-set", "needs a variable's name, = or +=, and a value") };
+    let [name, path @ .., op, value] = call.args.as_slice() else { return failed("var-set", "needs a variable's name, = or +=, and a value") };
     let op = match op.to_text().as_str() {
         "=" => crate::ast::AssignOp::Set,
         "+=" => crate::ast::AssignOp::Add,
         other => return failed("var-set", format!("no operator '{other}': = or +=")),
     };
-    shell.change_var(name.to_text().trim_start_matches('$'), op, value.clone())
+    shell.change_var(name.to_text().trim_start_matches('$'), path, op, value.clone())
 }
 
 /// `var-shift name`: the first item of the list in a variable, taken from it (a queue's Dequeue).
@@ -454,7 +457,7 @@ pub fn var_shift(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         return failed("var-shift", format!("${var} is empty"));
     }
     let first = list.remove(0);
-    shell.set_var_anywhere(&var, Value::List(list));
+    shell.change_var(&var, &[], crate::ast::AssignOp::Set, Value::list(list))?;
     shell.emit(out, first);
     Ok(())
 }
@@ -463,7 +466,7 @@ pub fn var_shift(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 pub fn var_pop(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let (var, mut list) = var_list(shell, "var-pop", &call.args)?;
     let Some(last) = list.pop() else { return failed("var-pop", format!("${var} is empty")) };
-    shell.set_var_anywhere(&var, Value::List(list));
+    shell.change_var(&var, &[], crate::ast::AssignOp::Set, Value::list(list))?;
     shell.emit(out, last);
     Ok(())
 }
@@ -474,12 +477,12 @@ pub fn var_add_unique(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("var-add-unique", call.args, &call.bare, &["i|ignore-case"])?;
     let (var, mut list) = var_list(shell, "var-add-unique", &args.rest)?;
     let Some(value) = args.rest.get(1).cloned() else { return failed("var-add-unique", "needs the value to add") };
-    let same = |a: &Value| if args.has("ignore-case") { a.to_text().to_lowercase() == value.to_text().to_lowercase() } else { equals(a, &value) };
+    let same = |a: &Value| if args.has("ignore-case") { a.to_text().to_lowercase() == value.to_text().to_lowercase() } else { crate::value::equals_as_operator(a, &value) };
     let added = !list.iter().any(same);
     if added {
         list.push(value);
     }
-    shell.set_var_anywhere(&var, Value::List(list));
+    shell.change_var(&var, &[], crate::ast::AssignOp::Set, Value::list(list))?;
     shell.emit(out, Value::Bool(added));
     Ok(())
 }
@@ -490,7 +493,7 @@ pub fn var_remove(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("var-remove", call.args, &call.bare, &["a|all", "i|ignore-case"])?;
     let (var, mut list) = var_list(shell, "var-remove", &args.rest)?;
     let Some(value) = args.rest.get(1).cloned() else { return failed("var-remove", "needs the value to take out") };
-    let same = |a: &Value| if args.has("ignore-case") { a.to_text().to_lowercase() == value.to_text().to_lowercase() } else { equals(a, &value) };
+    let same = |a: &Value| if args.has("ignore-case") { a.to_text().to_lowercase() == value.to_text().to_lowercase() } else { crate::value::equals_as_operator(a, &value) };
     let before = list.len();
     if args.has("all") {
         list.retain(|a| !same(a));
@@ -498,7 +501,7 @@ pub fn var_remove(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         list.remove(at);
     }
     let removed = list.len() != before;
-    shell.set_var_anywhere(&var, Value::List(list));
+    shell.change_var(&var, &[], crate::ast::AssignOp::Set, Value::list(list))?;
     shell.emit(out, Value::Bool(removed));
     Ok(())
 }
@@ -641,9 +644,20 @@ pub fn is_type(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         "double" | "float" | "single" | "decimal" => matches!(value, Value::Float(_)),
         "valuetype" => matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Date(_) | Value::Span(_)),
         "bool" | "boolean" | "switch" => matches!(value, Value::Bool(_)),
-        "array" | "object[]" | "string[]" | "int[]" | "collections.ienumerable" | "collections.arraylist" | "collections.generic.list[object]" => matches!(value, Value::List(_)),
-        "byte[]" => matches!(value, Value::List(items) if items.iter().all(|i| matches!(i, Value::Int(n) if (0..256).contains(n)))),
-        "hashtable" | "collections.idictionary" | "pscustomobject" | "psobject" | "collections.specialized.ordereddictionary" => matches!(value, Value::Map(_)),
+        // (An array is a list that isn't another collection; a collection is its own type)
+        "array" | "object[]" | "string[]" | "int[]" => matches!(value, Value::List(items) if items.borrow().kind.as_deref().is_none_or(|k| k.ends_with("[]"))),
+        "collections.ienumerable" | "collections.icollection" | "collections.ilist" => matches!(value, Value::List(_)),
+        other if crate::value::collection_type(other).is_some() => {
+            let wanted = crate::value::collection_type(other).unwrap_or_default();
+            matches!(value, Value::List(items) if items.borrow().kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(&wanted)))
+        }
+        "byte[]" => matches!(value, Value::List(items) if items.borrow().iter().all(|i| matches!(i, Value::Int(n) if (0..256).contains(n)))),
+        // (A hashtable, an ordered dictionary and an object are each their own type)
+        "hashtable" => matches!(value, Value::Map(map) if matches!(map.borrow().1, crate::value::MapKind::Table | crate::value::MapKind::Splat)),
+        "collections.specialized.ordereddictionary" => matches!(value, Value::Map(map) if map.borrow().1 == crate::value::MapKind::Ordered),
+        "collections.idictionary" => matches!(value, Value::Map(map) if map.borrow().1.is_table()),
+        "pscustomobject" => matches!(value, Value::Map(map) if map.borrow().1 == crate::value::MapKind::Object),
+        "psobject" => matches!(value, Value::Map(_)),
         "datetime" => matches!(value, Value::Date(_)),
         "timespan" => matches!(value, Value::Span(_)),
         "version" => matches!(value, Value::Version(_)),
@@ -670,8 +684,19 @@ pub fn type_name(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         Value::Int(_) => ("System", "Int64"),
         Value::Float(_) => ("System", "Double"),
         Value::Bool(_) => ("System", "Boolean"),
-        Value::List(_) => ("System", "Object[]"),
-        Value::Map(_) => ("System.Collections", "Hashtable"),
+        // (A collection by its own type: ``List`1`` in ``System.Collections.Generic``, as .NET names a generic one)
+        Value::List(items) => {
+            let full = items.borrow().type_name().to_string();
+            let base = full.split('[').next().unwrap_or(&full).to_string();
+            let (space, name) = base.rsplit_once('.').map(|(s, n)| (s.to_string(), n.to_string())).unwrap_or_default();
+            let name = if full.ends_with("[]") { format!("{name}[]") } else { name };
+            shell.emit(out, Value::Str(if args.has("full") { full } else if space.is_empty() { base } else { name }));
+            return Ok(());
+        }
+        Value::Map(map) => {
+            let full = map.borrow().1.type_name();
+            full.rsplit_once('.').unwrap_or(("", full))
+        }
         Value::Date(_) => ("System", "DateTime"),
         Value::Span(_) => ("System", "TimeSpan"),
         Value::Version(_) => ("System", "Version"),
@@ -702,6 +727,45 @@ pub fn bits(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     Ok(())
 }
 
+/// `clone [value]`: a list or map as a new one holding the same items (a shallow copy, as .NET's Clone and a
+/// collection's ToArray give), which a translated script can change without changing the one it came from; any other
+/// value as it is.
+pub fn clone(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("clone", call.args, &call.bare, &["to-array"])?;
+    let value = match (args.rest.first().cloned(), call.input) {
+        (Some(value), _) => value,
+        (None, Some(items)) => crate::shell::collapse(items),
+        (None, None) => Value::Null,
+    };
+    // (An ordered dictionary has no Clone in .NET: calling it fails, as PowerShell's method call does)
+    if let Value::Map(map) = &value
+        && map.borrow().1 == crate::value::MapKind::Ordered
+    {
+        let message = format!("Method invocation failed because [{}] does not contain a method named 'Clone'.", crate::value::MapKind::Ordered.type_name());
+        if shell.stops_at_errors() {
+            return Err(Flow::Error(message));
+        }
+        shell.write_err(&message);
+        shell.status = 1;
+        return Ok(());
+    }
+    shell.emit(out, match value {
+        // (A collection's ToArray: an array of its items, typed by its items' type, as `Int32[]` of a List[int])
+        Value::List(items) if args.has("to-array") => {
+            let items = items.borrow();
+            let element = items.kind.as_deref().and_then(|k| k.split_once("`1[")).map(|(_, rest)| format!("{}[]", &rest[..rest.len() - 1]));
+            match element {
+                Some(array) => Value::collection(items.to_vec(), &array),
+                None => Value::list(items.to_vec()),
+            }
+        }
+        Value::List(items) => Value::List(crate::value::shared(items.borrow().clone())),
+        Value::Map(map) => Value::map(map.borrow().clone()),
+        other => other,
+    });
+    Ok(())
+}
+
 /// `ref-make name`, `ref-get ref`, `ref-set ref value`: a variable passed by its name, as PowerShell's [ref] passes
 /// one, read and set through it where it is.
 pub fn ref_make(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
@@ -711,14 +775,14 @@ pub fn ref_make(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut map = Map::new();
     map.insert("Ref", Value::Str(name));
     map.insert("Scope", Value::Int(scope as i64));
-    shell.emit(out, Value::Map(map));
+    shell.emit(out, Value::map(map));
     Ok(())
 }
 
 /// A reference's variable and its scope, when the value is a reference.
 fn reference(value: Option<&Value>) -> Option<(String, usize)> {
     let Some(Value::Map(map)) = value else { return None };
-    match (map.get("Ref"), map.get("Scope"), map.0.len()) {
+    match (map.borrow().get("Ref"), map.borrow().get("Scope"), map.borrow().0.len()) {
         (Some(Value::Str(name)), Some(Value::Int(scope)), 2) => Some((name.clone(), *scope as usize)),
         _ => None,
     }

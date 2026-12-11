@@ -31,9 +31,9 @@ pub fn group(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         map.insert("Count", Value::Int(members.len() as i64));
         map.insert("Name", Value::Str(name));
         if !args.has("no-element") {
-            map.insert("Group", Value::List(members));
+            map.insert("Group", Value::list(members));
         }
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -44,7 +44,7 @@ pub fn members(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut seen: Vec<String> = Vec::new();
     for value in subjects(call.input, call.args) {
         let names: Vec<(String, Value)> = match &value {
-            Value::Map(map) => map.0.clone(),
+            Value::Map(map) => map.borrow().0.clone(),
             Value::File(_) => ["Name", "FullName", "Extension", "Length", "LastWriteTime", "DirectoryName"].iter().map(|n| (n.to_string(), value.field(n).unwrap_or(Value::Null))).collect(),
             _ => Vec::new(),
         };
@@ -57,7 +57,7 @@ pub fn members(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             map.insert("Name", Value::Str(name.clone()));
             map.insert("MemberType", Value::Str("NoteProperty".into()));
             map.insert("Definition", Value::Str(format!("{} {name}={}", field.type_name(), field.to_text())));
-            shell.emit(out, Value::Map(map));
+            shell.emit(out, Value::map(map));
         }
     }
     Ok(())
@@ -129,7 +129,7 @@ pub fn from_csv(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         for (i, name) in header.iter().enumerate() {
             map.insert(name.clone(), fields.get(i).map(|f| Value::Str(f.clone())).unwrap_or(Value::Null));
         }
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -153,7 +153,7 @@ pub fn to_csv(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         return Ok(());
     };
     let names: Vec<String> = match first {
-        Value::Map(map) => map.keys().cloned().collect(),
+        Value::Map(map) => map.borrow().keys().cloned().collect(),
         _ => vec!["Value".into()],
     };
     let mut lines = Vec::new();
@@ -190,9 +190,27 @@ pub fn to_csv(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 pub fn object(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     for value in subjects(call.input, call.args) {
         match value {
-            Value::Map(mut map) => {
+            Value::Map(map) => {
+                // (A new object, as [pscustomobject] makes one from the hashtable)
+                let mut map = crate::value::owned(map);
                 map.1 = crate::value::MapKind::Object;
-                shell.emit(out, Value::Map(map));
+                shell.emit(out, Value::map(map));
+            }
+            other => shell.emit(out, other),
+        }
+    }
+    Ok(())
+}
+
+/// `ordered [map]`: a map made an ordered dictionary, as PowerShell's `[ordered]@{}` is: keys and values, as a
+/// hashtable's, named System.Collections.Specialized.OrderedDictionary.
+pub fn ordered(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    for value in subjects(call.input, call.args) {
+        match value {
+            Value::Map(map) => {
+                let mut map = crate::value::owned(map);
+                map.1 = crate::value::MapKind::Ordered;
+                shell.emit(out, Value::map(map));
             }
             other => shell.emit(out, other),
         }
@@ -209,7 +227,7 @@ pub fn map_of(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     for pair in call.args.chunks(2) {
         map.insert(pair[0].to_text(), pair[1].clone());
     }
-    shell.emit(out, Value::Map(map));
+    shell.emit(out, Value::map(map));
     Ok(())
 }
 

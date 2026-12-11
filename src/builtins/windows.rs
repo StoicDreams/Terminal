@@ -66,7 +66,7 @@ fn reg_value(kind: &str, data: &str) -> Value {
         // (Read as unsigned, as reg writes them: a QWORD of all ones is -1, as .NET's Int64 reads it)
         "REG_DWORD" => u32::from_str_radix(data.trim_start_matches("0x"), 16).map(|n| Value::Int(i64::from(n))).unwrap_or(Value::Str(data.into())),
         "REG_QWORD" => u64::from_str_radix(data.trim_start_matches("0x"), 16).map(|n| Value::Int(n as i64)).unwrap_or(Value::Str(data.into())),
-        "REG_MULTI_SZ" => Value::List(data.split("\\0").filter(|s| !s.is_empty()).map(|s| Value::Str(s.into())).collect()),
+        "REG_MULTI_SZ" => Value::list(data.split("\\0").filter(|s| !s.is_empty()).map(|s| Value::Str(s.into())).collect()),
         _ => Value::Str(data.into()),
     }
 }
@@ -95,7 +95,7 @@ pub fn registry(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 for (n, kind, data) in values {
                     map.insert(n, reg_value(&kind, &data));
                 }
-                shell.emit(out, Value::Map(map));
+                shell.emit(out, Value::map(map));
             } else if let Some((_, kind, data)) = values.into_iter().next() {
                 shell.emit(out, reg_value(&kind, &data));
             }
@@ -113,7 +113,7 @@ pub fn registry(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 _ => "REG_SZ",
             };
             let data = match value {
-                Value::List(items) => items.iter().map(Value::to_text).collect::<Vec<_>>().join("\\0"),
+                Value::List(items) => items.borrow().iter().map(Value::to_text).collect::<Vec<_>>().join("\\0"),
                 other => other.to_text(),
             };
             let words = vec!["add".into(), key, "/v".into(), name, "/t".into(), kind.into(), "/d".into(), data, "/f".into()];
@@ -224,7 +224,7 @@ pub fn win_events(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, map) in found.into_iter().take(max.map(|n| n.max(0) as usize).unwrap_or(usize::MAX)) {
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }

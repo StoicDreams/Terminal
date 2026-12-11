@@ -2,6 +2,7 @@
 
 use super::powershell::*;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[path = "dotnet.rs"]
 mod dotnet;
@@ -22,6 +23,9 @@ struct FnInfo {
 
 pub struct Emitter {
     pub problems: Vec<(usize, String)>,
+    /// Arguments past a cmdlet's positional parameters, with the line and what's said if its translation never reads
+    /// them: PowerShell refuses such an argument, where they were dropped.
+    leftovers: Vec<(Rc<std::cell::Cell<bool>>, usize, String)>,
     pub scripts: Vec<String>,
     functions: HashMap<String, FnInfo>,
     line: usize,
@@ -174,6 +178,11 @@ fn bare_safe(text: &str) -> bool {
         && text.chars().all(|c| !c.is_whitespace() && c != MARK && !";|&<>(){}'\"$`\\".contains(c))
 }
 
+/// Whether a program's name can be written as it is after `^`, where true, false and null are names like any other.
+fn bare_safe_after_caret(text: &str) -> bool {
+    matches!(text, "true" | "false" | "null") || bare_safe(text)
+}
+
 /// Text as a Proxy Terminal double-quoted string's inside.
 fn escape_text(text: &str) -> String {
     let mut out = String::new();
@@ -244,10 +253,18 @@ fn number_text(f: f64) -> String {
 struct Bound {
     named: HashMap<&'static str, Option<Expr>>,
     rest: Vec<Expr>,
+    /// Whether the cmdlet's translation read the arguments no parameter took (see `Emitter::leftovers`)
+    rest_read: Rc<std::cell::Cell<bool>>,
     quiet: bool,
 }
 
 impl Bound {
+    /// The arguments past the cmdlet's positional parameters, for the cmdlets that take them (Write-Host's values).
+    fn rest(&self) -> &[Expr] {
+        self.rest_read.set(true);
+        &self.rest
+    }
+
     fn has(&self, key: &str) -> bool {
         self.named.contains_key(key)
     }
@@ -275,6 +292,7 @@ impl Emitter {
     pub fn new() -> Self {
         Self {
             problems: Vec::new(),
+            leftovers: Vec::new(),
             scripts: Vec::new(),
             functions: HashMap::new(),
             line: 0,
@@ -532,11 +550,15 @@ impl Emitter {
                             let pattern = self.text_word(key);
                             format!("(${var} | like{} {pattern})", if case_sensitive { " -c" } else { "" })
                         }
+                        // (Compared as text, as PowerShell's switch compares a value with a case: `switch (1) { '01' }`
+                        // doesn't match, and any two hashtables do)
                         _ => {
-                            let numeric = matches!(key, Expr::Int(_) | Expr::Float(_));
-                            let key = self.expr(key).wrapped();
-                            let op = if case_sensitive || numeric { "==" } else { "eqi" };
-                            format!("${var} {op} {key}")
+                            let key = match literal_text(key).filter(|_| matches!(key, Expr::Str { .. })) {
+                                Some(_) => self.expr(key).wrapped(),
+                                None => format!("(str {})", self.expr(key).wrapped()),
+                            };
+                            let op = if case_sensitive { "==" } else { "eqi" };
+                            format!("(str ${var}) {op} {key}")
                         }
                     };
                     let mark = has_default.then(|| format!("let {matched} = true"));
@@ -757,9 +779,9 @@ impl Emitter {
             };
             // (A list parameter given nothing stays null, as PowerShell leaves it; a string given nothing is empty)
             lines.push(match cast {
-                "list" => format!("if ${name} != null {{ let {name} = (${name} | list) }}"),
+                "list" => format!("if null != ${name} {{ let {name} = (${name} | list) }}"),
                 "float" | "bool" | "str" => format!("let {name} = ({cast} ${name})"),
-                _ => format!("if ${name} != null {{ let {name} = ({cast} ${name}) }}"),
+                _ => format!("if null != ${name} {{ let {name} = ({cast} ${name}) }}"),
             });
         }
         if lines.is_empty() { None } else { Some(lines.join("; ")) }
@@ -1007,6 +1029,13 @@ impl Emitter {
                 if var.name.eq_ignore_ascii_case("LASTEXITCODE") {
                     return Some("exitcode".into());
                 }
+                // ($_ is the item it stands for, so `$_.Done = 1` changes the item)
+                if var.scope.is_none() && matches!(var.name.to_lowercase().as_str(), "_" | "psitem") {
+                    return match self.var_ref(var) {
+                        VarRef::Name(name) => Some(name),
+                        VarRef::Expr(_) => None,
+                    };
+                }
                 Some(self.var_name(&var.name))
             }
             Expr::Member(inner, name) if !name.chars().all(|c| c.is_alphanumeric() || c == '_') => Some(format!("{}[{}]", self.target(inner)?, quote(name))),
@@ -1017,6 +1046,26 @@ impl Emitter {
             }
             Expr::Cast(_, inner) => self.target(inner),
             _ => None,
+        }
+    }
+
+    /// An assignment's target as its variable's name and the keys and indexes of its part, as `var-set` takes them:
+    /// `$a.b[0]` is `a` with `"b"` and `0`.
+    pub(super) fn target_keys(&mut self, target: &Expr) -> Option<(String, Vec<String>)> {
+        match target {
+            Expr::Member(inner, name) => {
+                let (var, mut keys) = self.target_keys(inner)?;
+                let name = if name.chars().all(|c| c.is_alphanumeric() || c == '_') { member_name(name) } else { name.clone() };
+                keys.push(quote(&name));
+                Some((var, keys))
+            }
+            Expr::Index(inner, index) => {
+                let (var, mut keys) = self.target_keys(inner)?;
+                keys.push(self.expr(index).wrapped());
+                Some((var, keys))
+            }
+            Expr::Cast(_, inner) => self.target_keys(inner),
+            other => Some((self.target(other)?, Vec::new())),
         }
     }
 
@@ -1111,17 +1160,18 @@ impl Emitter {
         {
             return text;
         }
-        // ([Array]::Sort($a) and [Array]::Reverse($a): the variable sorted or reversed; with StringComparer.Ordinal by
-        // the characters' codes alone)
+        // ([Array]::Sort($a) and [Array]::Reverse($a): the array sorted or reversed where it is, for every variable
+        // holding it; with StringComparer.Ordinal by the characters' codes alone)
         if let Some(Expr::StaticInvoke(ty, method, args)) = single_expr(chain)
             && dotnet::short_type(ty) == "array"
             && let Some(target) = args.first()
             && let Some(path) = self.target(target)
+            && let Some(set) = self.var_set(target)
         {
             let ordinal = args.get(1).is_some_and(|a| matches!(a, Expr::Static(_, n) if n.eq_ignore_ascii_case("Ordinal")));
             match method.to_lowercase().as_str() {
-                "sort" => return format!("let {path} = (${path} | sort --keep-nulls{} | list)", if ordinal { " --ordinal" } else { "" }),
-                "reverse" => return format!("let {path} = (${path} | reverse | list)"),
+                "sort" => return format!("{set} = (${path} | sort --keep-nulls{} | list)", if ordinal { " --ordinal" } else { "" }),
+                "reverse" => return format!("{set} = (${path} | reverse | list)"),
                 _ => {}
             }
         }
@@ -1286,8 +1336,9 @@ impl Emitter {
     /// Binds a cmdlet's arguments to its parameters (by any unique start of their names, in any case), saying
     /// which it doesn't know.
     fn bind(&mut self, cmdlet: &str, args: &[Arg], specs: &[Spec], positional: &[&'static str]) -> Bound {
-        let mut bound = Bound { named: HashMap::new(), rest: Vec::new(), quiet: false };
+        let mut bound = Bound { named: HashMap::new(), rest: Vec::new(), rest_read: Rc::new(std::cell::Cell::new(false)), quiet: false };
         let mut values = Vec::new();
+        let mut unknown = false;
         let mut i = 0;
         while i < args.len() {
             match &args[i] {
@@ -1339,6 +1390,8 @@ impl Emitter {
                         .collect();
                     let Some(spec) = found.first() else {
                         self.problem(format!("{cmdlet}'s -{name}"));
+                        // (Its value, if it takes one, would be read as an argument no parameter takes: it's said once)
+                        unknown = true;
                         i += 1;
                         continue;
                     };
@@ -1388,6 +1441,10 @@ impl Emitter {
             }
         }
         bound.rest = values.collect();
+        if let Some(first) = bound.rest.first().filter(|_| !unknown) {
+            let what = literal_text(first).unwrap_or_else(|| String::from("a value"));
+            self.leftovers.push((bound.rest_read.clone(), self.line, format!("{cmdlet} given an argument no parameter takes ({what})")));
+        }
         bound
     }
 
@@ -1509,8 +1566,10 @@ impl Emitter {
         }
         // (A module's or the host's command is PowerShell's, given numbers as numbers; a program is given words)
         let args = self.native_args(args, is_cmdlet_name(name));
-        let word = self.name_word(name);
         let forced = if BUILTIN_NAMES.contains(&lower.as_str()) { "^" } else { "" };
+        // (After ^ a name is a program's whatever it is, so true and false are written as they are: quoted, `^run
+        // "false"` ran a program named run)
+        let word = if forced.is_empty() || !bare_safe_after_caret(name) { self.name_word(name) } else { name.to_string() };
         format!("{forced}{word}{args}{redirects}")
     }
 
@@ -1711,7 +1770,7 @@ impl Emitter {
                 if b.has("Separator") {
                     self.problem("Write-Host -Separator");
                 }
-                for value in b.get("Object").into_iter().chain(b.rest.iter()).cloned().collect::<Vec<_>>() {
+                for value in b.get("Object").into_iter().chain(b.rest().iter()).cloned().collect::<Vec<_>>() {
                     text.push(' ');
                     text.push_str(&self.text_word(&value));
                 }
@@ -1719,7 +1778,7 @@ impl Emitter {
             }
             "write-output" | "echo" | "write" => {
                 let b = self.bind("Write-Output", args, &[p(&["InputObject"]), sw(&["NoEnumerate"])], &["InputObject"]);
-                let values: Vec<Expr> = b.get("InputObject").into_iter().chain(b.rest.iter()).cloned().collect();
+                let values: Vec<Expr> = b.get("InputObject").into_iter().chain(b.rest().iter()).cloned().collect();
                 // (One value starting a pipeline is put out as itself, a list as its items, as Write-Output
                 // gives them, unless -NoEnumerate)
                 if let [value] = values.as_slice()
@@ -1740,7 +1799,7 @@ impl Emitter {
                 let b = self.bind("Write-Warning", args, &[p(&["Message"])], &["Message"]);
                 let message = b.get("Message").map(|m| self.expr(m).wrapped()).unwrap_or_else(|| "\"\"".into());
                 // (On the output, as `pwsh -File` writes a warning, not on errors)
-                one(format!("print -c yellow (\"WARNING: \" + {message}){redirects}"))
+                one(format!("print --warning {message}{redirects}"))
             }
             "write-error" => {
                 let b = self.bind("Write-Error", args, &[p(&["Message"]), p(&["Category"]), p(&["ErrorId"])], &["Message"]);
@@ -1832,7 +1891,7 @@ impl Emitter {
                     self.problem("Join-Path -Resolve");
                 }
                 let mut parts: Vec<Expr> = ["Path", "ChildPath", "AdditionalChildPath"].iter().filter_map(|k| b.get(k).cloned()).collect();
-                parts.extend(b.rest.iter().cloned());
+                parts.extend(b.rest().iter().cloned());
                 let words: Vec<String> = parts.iter().map(|e| self.text_word(e)).collect();
                 one(format!("join-path {}{redirects}", words.join(" ")))
             }
@@ -1904,7 +1963,7 @@ impl Emitter {
                     &["Path", "Filter"],
                 );
                 // (A path with a wildcard is the items it matches, not what folders among them hold)
-                let pattern = b.get("Path").or_else(|| b.rest.first()).cloned().filter(|p| literal_text(p).is_some_and(|t| t.contains(['*', '?'])));
+                let pattern = b.get("Path").or_else(|| b.rest().first()).cloned().filter(|p| literal_text(p).is_some_and(|t| t.contains(['*', '?'])));
                 if let Some(pattern) = pattern
                     && !b.has("Recurse")
                     && !b.has("Depth")
@@ -1986,14 +2045,14 @@ impl Emitter {
                     text.push(' ');
                     text.push_str(&self.path_word(&path, false));
                 }
-                if let Some(path) = b.rest.first().cloned() {
+                if let Some(path) = b.rest().first().cloned() {
                     text.push(' ');
                     text.push_str(&self.path_word(&path, true));
                 }
                 // (-Include and -Exclude: names matching any of the patterns kept, or left out. -Include looks only
                 // inside a folder named with a wildcard, or with -Recurse: else it finds nothing, as PowerShell's)
                 let mut stages = vec![format!("{text}{}", quiet(&b))];
-                let wildcard = [b.get("Path"), b.get("LiteralPath"), b.rest.first()].into_iter().flatten().any(|p| literal_text(p).is_some_and(|t| t.contains(['*', '?'])));
+                let wildcard = [b.get("Path"), b.get("LiteralPath"), b.rest().first()].into_iter().flatten().any(|p| literal_text(p).is_some_and(|t| t.contains(['*', '?'])));
                 if b.has("Include") && !b.has("Recurse") && !b.has("Depth") && !wildcard {
                     stages.push("where { 1 == 0 }".into());
                 }
@@ -2041,7 +2100,7 @@ impl Emitter {
                 if let Some(path) = b.get("LiteralPath").cloned() {
                     paths.push(self.path_word(&path, false));
                 }
-                for value in b.rest.clone() {
+                for value in b.rest().to_vec() {
                     paths.push(self.path_word(&value, true));
                 }
                 if !paths.is_empty() {
@@ -2147,7 +2206,7 @@ impl Emitter {
                     }
                 }
                 // (ForEach-Object { begin } { process } { end }: three blocks in order)
-                let blocks: Vec<Block> = b.rest.iter().filter_map(|e| if let Expr::ScriptBlock(bl) = e { Some(bl.clone()) } else { None }).collect();
+                let blocks: Vec<Block> = b.rest().iter().filter_map(|e| if let Expr::ScriptBlock(bl) = e { Some(bl.clone()) } else { None }).collect();
                 let process = b.get("Process").or_else(|| b.get("Parallel")).or_else(|| b.get("MemberName")).cloned();
                 if let (Some(Expr::ScriptBlock(first)), [process_block, rest @ ..]) = (&process, blocks.as_slice()) {
                     let begin = self.it_block(first);
@@ -2217,7 +2276,7 @@ impl Emitter {
                 // (Select-Object alone passes its input on without its nulls, 2026-12-10: `$x | Select-Object` with $x
                 // null gave one null)
                 if stages.is_empty() && !self.first_stage {
-                    stages.push("where { $it != null }".into());
+                    stages.push("where { null != $it }".into());
                 }
                 stages.last_mut().into_iter().for_each(|last| last.push_str(redirects));
                 Some(Some(stages))
@@ -2236,8 +2295,11 @@ impl Emitter {
                         }
                     }
                 }
-                // (Sorting by culture is sorting text as text: Proxy Terminal's sort already ignores case first)
+                // (Sorting by culture is how a translated script's sort orders text: the invariant culture's order)
                 let _ = b.get("Culture");
+                if b.has("CaseSensitive") {
+                    text.push_str(" --case-sensitive");
+                }
                 if b.has("Descending") {
                     text.push_str(" -r");
                 }
@@ -2393,8 +2455,9 @@ impl Emitter {
             "convertto-json" => {
                 let b = self.bind("ConvertTo-Json", args, &[p(&["InputObject"]), p(&["Depth"]), sw(&["Compress"]), sw(&["AsArray"]), p(&["EscapeHandling"]), sw(&["EnumsAsStrings"])], &["InputObject"]);
                 let compress = if b.has("Compress") { " --compress" } else { "" };
+                let depth = b.get("Depth").cloned().map(|e| format!(" --depth {}", self.word(&e))).unwrap_or_default();
                 let value = b.get("InputObject").cloned().map(|e| format!(" {}", self.word(&e))).unwrap_or_default();
-                one(format!("to-json{compress}{value}{redirects}"))
+                one(format!("to-json{compress}{depth}{value}{redirects}"))
             }
             "clear-host" | "cls" | "clear" => one("clear".into()),
             "out-null" => one("ignore".into()),
@@ -2727,7 +2790,7 @@ impl Emitter {
                     && pure(expr)
                 {
                     let value = self.expr(expr).wrapped();
-                    return Ex::atom(format!("(if {value} == null {{ [null] }} else {{ {value} | list }})"));
+                    return Ex::atom(format!("(if null == {value} {{ [null] }} else {{ {value} | list }})"));
                 }
                 let inner = self.inline(block);
                 // (Statements, or more than one, are run as one value first, then made a list)
@@ -2755,6 +2818,11 @@ impl Emitter {
                     Ex::atom(format!("({text})"))
                 }
             },
+            // ([ordered]@{}: a map of its own kind, which PowerShell names OrderedDictionary)
+            Expr::Hash { entries, ordered: true } => {
+                let map = self.expr(&Expr::Hash { entries: entries.clone(), ordered: false });
+                Ex::atom(format!("(ordered {})", map.text))
+            }
             Expr::Hash { entries, .. } => {
                 let mut items = Vec::new();
                 for (key, value) in entries {
@@ -2873,7 +2941,20 @@ impl Emitter {
             "double" | "float" | "single" | "decimal" => Ex::atom(format!("(float {})", inner_text(self))),
             "string" => Ex::atom(format!("(str {})", inner_text(self))),
             "bool" | "boolean" | "switch" => Ex::atom(format!("(bool {})", self.expr(inner).arg())),
-            "array" | "object[]" | "string[]" | "collections.arraylist" => Ex::atom(format!("({} | list)", inner_text(self))),
+            // (A variable or its part holding $null is $null as an array, as PowerShell casts it; one holding an array
+            // is that same array, while a .NET collection (not an array to is-type) becomes a new array)
+            "array" | "object[]" if matches!(inner, Expr::Var(_) | Expr::Member(..) | Expr::Index(..)) => {
+                let text = inner_text(self);
+                Ex::atom(format!("(if null == {text} {{ null }} else if (is-type {text} \"array\") {{ {text} }} else {{ {text} | list }})"))
+            }
+            "string[]" | "collections.arraylist" if matches!(inner, Expr::Var(_) | Expr::Member(..) | Expr::Index(..)) => {
+                let text = inner_text(self);
+                let of = if lower == "string[]" { "System.String[]".to_string() } else { "System.Collections.ArrayList".to_string() };
+                Ex::atom(format!("(if null == {text} {{ null }} else {{ {text} | list --of {} }})", quote(&of)))
+            }
+            "array" | "object[]" => Ex::atom(format!("({} | list)", inner_text(self))),
+            "string[]" => Ex::atom(format!("({} | list --of \"System.String[]\")", inner_text(self))),
+            "collections.arraylist" => Ex::atom(format!("({} | list --of \"System.Collections.ArrayList\")", inner_text(self))),
             "ordered" | "hashtable" | "object" => self.expr(inner),
             // (An object, not a hashtable: it shows as a table of its fields)
             "pscustomobject" | "psobject" => Ex::atom(format!("(object {})", self.word(inner))),
@@ -2918,21 +2999,8 @@ impl Emitter {
                 // (Text compared ignoring case, as PowerShell compares it, unless the c form asked otherwise)
                 // (A number on either side compares as numbers, where case can't matter: the plain symbol reads best)
                 let numeric = [left, right].iter().any(|e| matches!(e, Expr::Int(_) | Expr::Float(_)));
-                // (Text ordered minding case is ordered as .NET's culture orders it: by its letters first, then a
-                // small letter before its capital, where the symbols order by the characters' codes)
-                if case_sensitive && !numeric && matches!(base, "gt" | "ge" | "lt" | "le") {
-                    if !pure(left) || !pure(right) {
-                        self.problem(format!("the -{op} operator on something other than a variable or a value"));
-                        return Ex::atom("null");
-                    }
-                    let (ignoring, minding) = match base {
-                        "gt" => ("gti", "<"),
-                        "ge" => ("gti", "<="),
-                        "lt" => ("lti", ">"),
-                        _ => ("lti", ">="),
-                    };
-                    return Ex::op(format!("{l} {ignoring} {r} || ({l} eqi {r} && {l} {minding} {r})"));
-                }
+                // (Text ordered minding case is ordered by the comparison itself: in a translated script `<` and `>` order
+                // text as .NET's culture does, a small letter before its capital)
                 let symbol = match (base, case_sensitive || numeric) {
                     ("eq", true) => "==",
                     ("ne", true) => "!=",
@@ -2955,11 +3023,12 @@ impl Emitter {
                 Ex::op(format!("{l} {} {pattern}", if base == "match" { "=~" } else { "!~" }))
             }
             "like" | "notlike" => {
-                let l = self.expr(left).wrapped();
+                let l = self.expr(left).arg();
                 let pattern = self.text_word(right);
                 let flag = if case_sensitive { " -c" } else { "" };
-                let test = format!("({l} | like{flag} {pattern})");
-                if base == "like" { Ex::atom(test) } else { Ex { text: format!("!{test}"), prec: 1 } }
+                // (The left side whole, so a list on it is filtered, as PowerShell's -like filters an array)
+                let not = if base == "like" { "" } else { " --not" };
+                Ex::atom(format!("(like{flag}{not} --of {l} {pattern})"))
             }
             "replace" => {
                 let l = self.expr(left).wrapped();
@@ -3028,7 +3097,7 @@ impl Emitter {
             "??" => {
                 let l = self.expr(left).wrapped();
                 let r = self.expr(right).text;
-                Ex::atom(format!("(if {l} != null {{ {l} }} else {{ {r} }})"))
+                Ex::atom(format!("(if null != {l} {{ {l} }} else {{ {r} }})"))
             }
             ".." => {
                 let l = self.expr(left).wrapped();
@@ -3382,7 +3451,13 @@ impl Emitter {
         }
     }
 
-    pub fn finish(self) -> (Vec<(usize, String)>, Vec<String>) {
+    pub fn finish(mut self) -> (Vec<(usize, String)>, Vec<String>) {
+        for (read, line, what) in std::mem::take(&mut self.leftovers) {
+            if !read.get() && !self.problems.iter().any(|(l, w)| *l == line && *w == what) {
+                self.problems.push((line, what));
+            }
+        }
+        self.problems.sort_by_key(|(line, _)| *line);
         (self.problems, self.scripts)
     }
 }
@@ -3483,10 +3558,12 @@ fn is_boolean(expr: &Expr) -> bool {
     }
 }
 
-/// Whether a function changes what a parameter holds, so it's passed by reference (a [ref] parameter is already
-/// one, its .Value set where it refers).
+/// Whether a function changes what a parameter holds, so it's passed by reference: a StringBuilder, which is text in
+/// Proxy Terminal. Lists, maps and objects need not be, as they're shared with the function as PowerShell shares them
+/// (and a function giving its parameter a new value doesn't change the caller's); a [ref] parameter is already one,
+/// its .Value set where it refers.
 fn passed_by_ref(param: &Param, body: &Block) -> bool {
-    !param.switch && !param.ty.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("ref")) && dotnet::mutates(body, &param.name)
+    !param.switch && param.ty.as_deref().is_some_and(|t| t.to_lowercase().ends_with("stringbuilder")) && dotnet::mutates(body, &param.name)
 }
 
 /// A script block's parameters (its param block, after any comments) and the rest of it.

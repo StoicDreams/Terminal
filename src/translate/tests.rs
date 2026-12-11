@@ -17,6 +17,24 @@ pub(super) fn refused(source: &str) -> String {
     }
 }
 
+/// A translation kept as a script is marked to run with PowerShell's behaviors: the mark first, or after a `#!` line,
+/// which must stay first; `marks_powershell` finds it there in any case, and nowhere else.
+#[test]
+fn a_translation_kept_as_a_script_is_marked_as_powershell() {
+    let script = powershell("Write-Output 'hi'").unwrap().script();
+    assert_eq!(script, format!("{POWERSHELL_MARK}\n{}", t("Write-Output 'hi'")));
+    assert!(marks_powershell(&script));
+    let shebang = Translation { text: "#!/usr/bin/env proxsh\necho hi\n".into(), scripts: vec![], lines: vec![] };
+    assert_eq!(shebang.script(), format!("#!/usr/bin/env proxsh\n{POWERSHELL_MARK}\necho hi\n"));
+    let only = Translation { text: "#!/usr/bin/env proxsh".into(), scripts: vec![], lines: vec![] };
+    assert_eq!(only.script(), format!("#!/usr/bin/env proxsh\n{POWERSHELL_MARK}\n"));
+    assert!(marks_powershell("\u{feff}# PROXSH: PowerShell  \r\necho hi"));
+    assert!(marks_powershell("#!/bin/proxsh\n# proxsh: powershell"));
+    assert!(!marks_powershell("echo hi\n# proxsh: powershell"));
+    assert!(!marks_powershell("# proxsh: powershell please"));
+    assert!(!marks_powershell(""));
+}
+
 /// Each PowerShell source translates to its Proxy Terminal.
 pub(super) fn translates(cases: &[(&str, &str)]) {
     for (source, expected) in cases {
@@ -61,7 +79,7 @@ fn the_scripts_it_runs_are_named() {
 fn write_host_and_output() {
     assert_eq!(t("Write-Host 'Done' -ForegroundColor Green"), "print -c green \"Done\"\n");
     assert_eq!(t("Write-Host \"Failed: $($failed -join ', ')\" -ForegroundColor Red -NoNewline; exit 1"), "print -c red -n \"Failed: $(($failed | join \", \"))\"\nexit 1\n");
-    assert_eq!(t("Write-Output 'one' 'two'; echo hi; Write-Warning 'careful'"), "echo ([\"one\", \"two\"])\n\"hi\"\nprint -c yellow (\"WARNING: \" + \"careful\")\n");
+    assert_eq!(t("Write-Output 'one' 'two'; echo hi; Write-Warning 'careful'"), "echo ([\"one\", \"two\"])\n\"hi\"\nprint --warning \"careful\"\n");
 }
 
 #[test]
@@ -97,7 +115,7 @@ fn pipelines_of_files() {
     );
     assert_eq!(
         t("Get-ChildItem webapp/wc -Filter *.js | Where-Object { $_.Name -notlike '*.min.js' } | ForEach-Object { $_.FullName -replace '\\.js$', '.min.js' }"),
-        "ls --filter \"*.js\" webapp/wc | where { !($it.name | like \"*.min.js\") } | each { ($it.path | replace -r -i '\\.js$' \".min.js\") }\n"
+        "ls --filter \"*.js\" webapp/wc | where { (like --not --of $it.name \"*.min.js\") } | each { ($it.path | replace -r -i '\\.js$' \".min.js\") }\n"
     );
     assert_eq!(t("Get-ChildItem *.md -Recurse | Sort-Object Length -Descending | Select-Object -First 2"), "ls -R *.md | sort --by length -r | first 2\n");
     assert_eq!(t("$all | Where-Object Id -eq $id"), "$all | where { $it.Id eqi $id }\n");
@@ -111,16 +129,16 @@ fn operators_and_methods() {
     assert_eq!(t("$items -contains 2; 5 -notin $items; -not $a -and $b -or $c"), "2 ini $items\n5 not-ini $items\n(!$a && (bool $b)) || (bool $c)\n");
     assert_eq!(t("$s.Trim().ToLower().StartsWith('mi')"), "((($s | trim) | lower) | starts-with \"mi\")\n");
     assert_eq!(t("$v = [int]'42' + 1KB; [math]::Round(2.567, 2); [System.IO.Path]::GetTempPath()"), "let v = (int --of int32 \"42\") + 1024\n(round 2.567 2)\n(tempdir)\n");
-    assert_eq!(t("$b = $a ?? 'fallback'; $c = $a ? 1 : 2"), "let b = (if $a != null { $a } else { \"fallback\" })\nlet c = (if $a { 1 } else { 2 })\n");
+    assert_eq!(t("$b = $a ?? 'fallback'; $c = $a ? 1 : 2"), "let b = (if null != $a { $a } else { \"fallback\" })\nlet c = (if $a { 1 } else { 2 })\n");
 }
 
 #[test]
 fn text_compares_ignoring_case_as_in_powershell_unless_the_c_form_asks() {
     assert_eq!(t("$a -eq 'X'; $a -ieq 'X'; $a -ceq 'X'; $a -ne $b; $a -lt 'm'; $n -gt 3"), "$a eqi \"X\"\n$a eqi \"X\"\n$a == \"X\"\n$a nei $b\n$a lti \"m\"\n$n > 3\n");
     assert_eq!(t("$l -contains 'x'; $l -ccontains 'x'; 'x' -in $l; 'x' -cnotin $l; $h.ContainsKey('k')"), "\"x\" ini $l\n\"x\" in $l\n\"x\" ini $l\n\"x\" not-in $l\n\"k\" ini $h\n");
-    assert!(t("switch ($x) { 'a' { 1 } }").contains("if $ps_switch1 eqi \"a\" {"));
-    assert!(t("switch -CaseSensitive ($x) { 'a' { 1 } }").contains("if $ps_switch1 == \"a\" {"));
-    assert_eq!(t("$x | Sort-Object -Unique; $x | Sort-Object -Unique -CaseSensitive"), "$x | sort -u -i\n$x | sort -u\n");
+    assert!(t("switch ($x) { 'a' { 1 } }").contains("if (str $ps_switch1) eqi \"a\" {"));
+    assert!(t("switch -CaseSensitive ($x) { 'a' { 1 } }").contains("if (str $ps_switch1) == \"a\" {"));
+    assert_eq!(t("$x | Sort-Object -Unique; $x | Sort-Object -Unique -CaseSensitive"), "$x | sort -u -i\n$x | sort --case-sensitive -u\n");
     let dir = temp_dir("translated");
     let script = "$name = 'MyFiCDN'\nif ($name -eq 'myficdn') { 'eq' }\nif ($name -ceq 'myficdn') { 'ceq' }\nif (@('A', 'B') -contains 'b') { 'contains' }\nif ('b' -in @('A', 'B')) { 'in' }\nswitch ('HELLO') { 'hello' { 'switch' } }\n$h = @{ Key = 1 }\nif ($h.ContainsKey('KEY')) { 'key' }\n$h['KEY'] = 2\n$h.Key\n(@('b', 'B', 'a') | Sort-Object -Unique) -join ','\nif ('Apple.JS' -like '*.js') { 'like' }";
     assert_eq!(ran(&dir, script), "eq\ncontains\nin\nswitch\nkey\n2\na,B\nlike\n");
@@ -128,7 +146,7 @@ fn text_compares_ignoring_case_as_in_powershell_unless_the_c_form_asks() {
 
 #[test]
 fn values_and_environment() {
-    assert_eq!(t("$h = [ordered]@{ Name = 'app'; 'Two words' = 2 }; $h['Two words']"), "let h = {Name: \"app\", \"Two words\": 2}\n$h[\"Two words\"]\n");
+    assert_eq!(t("$h = [ordered]@{ Name = 'app'; 'Two words' = 2 }; $h['Two words']"), "let h = (ordered {Name: \"app\", \"Two words\": 2})\n$h[\"Two words\"]\n");
     assert_eq!(t("$env:RUST_LOG = 'debug'; $env:RUST_LOG; $ErrorActionPreference = 'Stop'"), "export RUST_LOG = (\"debug\")\n$env.RUST_LOG\nset stop-on-error\n");
     assert_eq!(t("$it = 1; $os = 2; $it + $os"), "let ps_it = 1\nlet ps_os = 2\n$ps_it + $ps_os\n");
     assert_eq!(t("\"C:\\new `t $HOME\""), "\"C:\\\\new \\t $HOME\"\n");
@@ -518,4 +536,15 @@ fn dates_count_from_utc_and_text_compares_by_culture() {
 #[test]
 fn unescaping_data_keeps_its_plus() {
     ran_as_pwsh("[uri]::UnescapeDataString('a+b%20c')\n[System.Net.WebUtility]::UrlDecode('a+b%20c')", "a+b c\na b c\n");
+}
+
+/// An ordered dictionary's Clone, which .NET hasn't, fails outside a try as PowerShell's method call does: said on the
+/// errors, and the script goes on.
+#[test]
+fn a_clone_an_ordered_dictionary_hasnt_is_said_and_the_script_goes_on() {
+    let dir = temp_dir("translated");
+    std::fs::write(dir.join("script.ps1"), "$o = [ordered]@{ a = 1 }\n$o.Clone()\n'after'\n").unwrap();
+    let (out, err, _) = run(&dir, "./script.ps1");
+    let err = crate::builtins::strip_colors(&err);
+    assert_eq!((out.as_str(), err.as_str()), ("after\n", "Method invocation failed because [System.Collections.Specialized.OrderedDictionary] does not contain a method named 'Clone'.\n"));
 }

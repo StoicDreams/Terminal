@@ -332,9 +332,9 @@ fn pings_are_shown_as_powershell_shows_them() {
     for (k, v) in [("Ping", Value::Int(1)), ("Source", Value::from("Wyrdloom64")), ("Destination", Value::from("127.0.0.1")), ("Address", Value::from("127.0.0.1")), ("Latency", Value::Int(0)), ("BufferSize", Value::Int(32)), ("Status", Value::from("Success")), ("PSView", Value::from("ping"))] {
         row.insert(k, v);
     }
-    let mut lines = format.lines(&Value::Map(row.clone()));
+    let mut lines = format.lines(&Value::map(row.clone()));
     row.insert("Ping", Value::Int(2));
-    lines.extend(format.lines(&Value::Map(row)));
+    lines.extend(format.lines(&Value::map(row)));
     crate::value::set_powershell_text(was);
     assert_eq!(
         lines.join("\n") + "\n",

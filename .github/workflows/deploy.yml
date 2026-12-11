@@ -24,7 +24,14 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
       - name: build
+        shell: bash
         run: cargo build --release --locked
+      # The steps after the build run with the proxsh just built, as GitHub runs PowerShell with pwsh (stopping at an
+      # error, and failing when the last program did), so each push runs it on every computer it's built for.
+      - name: use the proxsh just built
+        shell: bash
+        run: echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
       # The tests are unit tests: programs are played, files are in temporary folders, nothing needs installing.
       - name: run the tests
+        shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         run: cargo test --locked

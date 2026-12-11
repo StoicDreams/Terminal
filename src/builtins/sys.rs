@@ -64,7 +64,7 @@ fn command_info(name: String, kind: &str, file: String) -> Value {
     map.insert("Source", Value::Str(file.clone()));
     map.insert("Path", if file.is_empty() { Value::Null } else { Value::Str(file.clone()) });
     map.insert("Definition", Value::Str(file));
-    Value::Map(map)
+    Value::map(map)
 }
 
 pub fn run(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
@@ -74,7 +74,7 @@ pub fn run(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         Some(Value::Block(block)) => {
             // (With nothing piped to it, the block sees the $it it's run in, as `& { $_ }` in ForEach-Object sees
             // the item)
-            let input = call.input.map(Value::List).unwrap_or_else(|| shell.get_var("it"));
+            let input = call.input.map(Value::list).unwrap_or_else(|| shell.get_var("it"));
             shell.run_block_with_it(&block, input, out)
         }
         Some(Value::File(file)) => shell.run_named(&crate::value::path_text(&file.path), args.collect(), bare, call.input, out),
@@ -86,6 +86,10 @@ pub fn run(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 pub fn source(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut args = call.args.into_iter();
     let Some(value) = args.next() else { return failed("source", "needs a file") };
+    // (A block, as `. $block` and `. ([scriptblock]::Create($text))` give one, runs here, its variables kept)
+    if let Value::Block(block) = &value {
+        return shell.run_block(block, out);
+    }
     let path = path_of(shell, &value);
     shell.source_file(&path, args.flat_map(Value::into_items).collect(), out)
 }
@@ -141,7 +145,7 @@ pub fn splat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     for value in call.args {
         match value {
             Value::Map(map) => {
-                for (key, value) in map.0 {
+                for (key, value) in crate::value::owned(map).0 {
                     match value {
                         Value::Bool(true) => words.push(Value::Str(format!("-{key}"))),
                         Value::Bool(false) => {}
@@ -157,8 +161,8 @@ pub fn splat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
     // (Kept as a splat, so a command given it takes its words as arguments of their own)
     let mut map = crate::value::Map(Vec::new(), crate::value::MapKind::Splat);
-    map.insert("Splat", Value::List(words));
-    shell.emit(out, Value::Map(map));
+    map.insert("Splat", Value::list(words));
+    shell.emit(out, Value::map(map));
     Ok(())
 }
 
@@ -369,7 +373,7 @@ pub fn ps_modules(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 map.insert("Path", Value::Str(crate::value::path_text(&path.join(format!("{name}.psd1")))));
                 map.insert("ModuleBase", Value::Str(crate::value::path_text(&path)));
                 found_pester |= name.eq_ignore_ascii_case("pester");
-                shell.emit(out, Value::Map(map));
+                shell.emit(out, Value::map(map));
             }
         }
     }

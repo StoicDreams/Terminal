@@ -70,11 +70,36 @@ fn colored(name: &str, args: &Args, text: String) -> Res<String> {
     Ok(format!("\x1b[{codes}m{text}\x1b[0m"))
 }
 
-fn print_text(name: &str, call: Call) -> Res<(String, Args)> {
-    let args = Args::parse(name, call.args, &call.bare, &["c|color|foregroundcolor=", "b|background|backgroundcolor=", "n|no-newline|nonewline"])?;
-    let values = if args.rest.is_empty() { call.input.unwrap_or_default() } else { args.rest.clone() };
-    let text = values.iter().map(Value::to_text).collect::<Vec<_>>().join(" ");
-    let mut text = colored(name, &args, text)?;
+/// A warning's line, as PowerShell writes one: `WARNING: ` and the text, in its warning colors unless output is plain
+/// (`$PSStyle.OutputRendering = 'PlainText'`, or a shell showing no colors).
+pub fn warning_text(shell: &Shell, text: &str) -> String {
+    if shell.ps_format.plain { format!("WARNING: {text}") } else { format!("\x1b[33;1mWARNING: {text}\x1b[0m") }
+}
+
+/// A value given to Write-Host, as it writes one: a list's items each in turn, a hashtable's entries as `[key, value]`,
+/// anything else as its text (a list or map holding itself written once).
+fn host_text(value: &Value) -> String {
+    let Some(_walking) = crate::value::walk_into("host", value) else { return value.member_text() };
+    match value {
+        Value::List(items) => items.borrow().iter().map(host_text).collect::<Vec<_>>().join(" "),
+        Value::Map(map) if map.borrow().1.is_table() && map.borrow().get("ToString").is_none() => {
+            map.borrow().0.iter().map(|(k, v)| format!("[{k}, {}]", v.member_text())).collect::<Vec<_>>().join(" ")
+        }
+        other => other.to_text(),
+    }
+}
+
+fn print_text(shell: &Shell, name: &str, call: Call) -> Res<(String, Args)> {
+    let args = Args::parse(name, call.args, &call.bare, &["c|color|foregroundcolor=", "b|background|backgroundcolor=", "n|no-newline|nonewline", "warning"])?;
+    let text = if args.rest.is_empty() {
+        call.input.unwrap_or_default().iter().map(Value::to_text).collect::<Vec<_>>().join(" ")
+    } else if crate::value::powershell_text() {
+        args.rest.iter().map(host_text).collect::<Vec<_>>().join(" ")
+    } else {
+        args.rest.iter().map(Value::to_text).collect::<Vec<_>>().join(" ")
+    };
+    // (A warning, as Write-Warning writes one: in PowerShell's warning colors)
+    let mut text = if args.has("warning") { warning_text(shell, &text) } else { colored(name, &args, text)? };
     if !args.has("no-newline") {
         text.push('\n');
     }
@@ -82,13 +107,13 @@ fn print_text(name: &str, call: Call) -> Res<(String, Args)> {
 }
 
 pub fn print(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let (text, _) = print_text("print", call)?;
+    let (text, _) = print_text(shell, "print", call)?;
     shell.write_out(&text);
     Ok(())
 }
 
 pub fn eprint(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let (text, _) = print_text("eprint", call)?;
+    let (text, _) = print_text(shell, "eprint", call)?;
     shell.write_err_raw(&text);
     Ok(())
 }
@@ -536,8 +561,8 @@ pub fn len(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     };
     let n = match &value {
         Value::Str(s) => s.chars().count(),
-        Value::List(items) => items.len(),
-        Value::Map(map) => map.0.len(),
+        Value::List(items) => items.borrow().len(),
+        Value::Map(map) => map.borrow().0.len(),
         Value::Null => 0,
         other => other.to_text().chars().count(),
     };
@@ -556,10 +581,10 @@ pub fn contains(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     };
     let fold = |s: String| if args.has("ignore-case") { s.to_lowercase() } else { s };
     let found = match &haystack {
-        Value::List(items) => items.iter().any(|item| {
-            if args.has("ignore-case") { fold(item.to_text()) == fold(needle.to_text()) } else { crate::value::equals(item, &needle) }
+        Value::List(items) => items.borrow().iter().any(|item| {
+            if args.has("ignore-case") { fold(item.to_text()) == fold(needle.to_text()) } else { crate::value::equals_as_operator(item, &needle) }
         }),
-        Value::Map(map) => map.get(&needle.to_text()).is_some(),
+        Value::Map(map) => map.borrow().get(&needle.to_text()).is_some(),
         other => fold(other.to_text()).contains(&fold(needle.to_text())),
     };
     shell.emit(out, Value::Bool(found));
@@ -598,7 +623,7 @@ pub fn index_of(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
     let needle = rest.remove(0);
     if let Some(Value::List(items)) = rest.first() {
-        let found = items.iter().position(|i| crate::value::equals(i, &needle));
+        let found = items.borrow().iter().position(|i| crate::value::equals_as_operator(i, &needle));
         shell.emit(out, Value::Int(found.map(|i| i as i64).unwrap_or(-1)));
         return Ok(());
     }
@@ -617,7 +642,7 @@ pub fn index_of(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 pub fn chars(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     for value in super::subjects(call.input, call.args) {
         let list = value.to_text().chars().map(|c| Value::Str(c.to_string())).collect();
-        shell.emit(out, Value::List(list));
+        shell.emit(out, Value::list(list));
     }
     Ok(())
 }
@@ -653,7 +678,19 @@ pub fn char_(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 }
 
 pub fn like(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
-    let mut args = Args::parse("like", call.args, &call.bare, &["c|case-sensitive"])?;
+    let mut args = Args::parse("like", call.args, &call.bare, &["c|case-sensitive", "of=", "not"])?;
+    // (--of: the value tested whole, as PowerShell's -like and -notlike take their left side: a list in a translated
+    // script is filtered, its items that match (or don't, with --not) given as a list; else whether it matches)
+    if let Some(of) = args.value("of").cloned() {
+        let Some(pattern) = args.take_rest().first().map(Value::to_text) else { return failed("like", "needs a pattern") };
+        let test = |value: &Value| crate::glob::matches(&pattern, &value.to_text(), !args.has("case-sensitive")) != args.has("not");
+        let result = match &of {
+            Value::List(items) if crate::value::powershell_text() => Value::list(items.borrow().iter().filter(|item| test(item)).cloned().collect()),
+            other => Value::Bool(test(other)),
+        };
+        shell.emit(out, result);
+        return Ok(());
+    }
     let (params, subjects) = split_subjects("like", call.input, args.take_rest(), 1)?;
     let Some(pattern) = params.first().map(Value::to_text) else { return failed("like", "needs a pattern") };
     for subject in subjects {
@@ -705,12 +742,23 @@ pub fn from_json(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 
 pub fn to_json(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut args = Args::parse("to-json", call.args, &call.bare, &["compress", "depth="])?;
+    // (A translated script's ConvertTo-Json goes 2 levels in unless told otherwise, as PowerShell's does)
+    let depth = match args.number("to-json", "depth")? {
+        Some(n) => Some(usize::try_from(n).map_err(|_| Flow::Fail(format!("to-json: --depth {n} is less than 0")))?),
+        None if crate::value::powershell_text() => Some(2),
+        None => None,
+    };
     let value = match (args.take_rest().into_iter().next(), call.input) {
         (Some(value), _) => value,
         (None, Some(items)) => collapse(items),
         (None, None) => return failed("to-json", "needs a value"),
     };
-    shell.emit(out, Value::Str(crate::json::write(&value, !args.has("compress"))));
+    let (json, cut) = crate::json::write_to_depth(&value, !args.has("compress"), depth);
+    if cut {
+        let depth = depth.unwrap_or_default();
+        shell.write_out(&format!("{}\n", warning_text(shell, &format!("Resulting JSON is truncated as serialization has exceeded the set depth of {depth}."))));
+    }
+    shell.emit(out, Value::Str(json));
     Ok(())
 }
 

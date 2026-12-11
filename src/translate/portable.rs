@@ -392,8 +392,8 @@ impl Emitter {
                 let b = self.bind("Switch-Process", args, &[p(&["WithCommand"])], &["WithCommand"]);
                 // (The program takes this one's place: it runs, and the script ends with its exit code)
                 let words: Vec<Expr> = match b.get("WithCommand").cloned() {
-                    Some(Expr::Array(items)) => items.into_iter().chain(b.rest.iter().cloned()).collect(),
-                    Some(one) => std::iter::once(one).chain(b.rest.iter().cloned()).collect(),
+                    Some(Expr::Array(items)) => items.into_iter().chain(b.rest().iter().cloned()).collect(),
+                    Some(one) => std::iter::once(one).chain(b.rest().iter().cloned()).collect(),
                     None => {
                         self.problem("Switch-Process without a program");
                         return Some(None);
@@ -1117,7 +1117,7 @@ impl Emitter {
                     }
                 }
                 // (PowerShell warns that it's obsolete, on the output, as -File writes warnings)
-                let warning = "print -c yellow \"WARNING: The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"";
+                let warning = "print --warning \"The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"";
                 one(format!("{warning}; {text}{}{redirects}", quiet(&b)))
             }
             "enable-netfirewallrule" | "disable-netfirewallrule" | "remove-netfirewallrule" | "set-netfirewallrule" => {

@@ -4,7 +4,7 @@ use super::{mock, stop};
 use crate::ast::BinOp;
 use crate::builtins::{Args, Call};
 use crate::shell::{Flow, Out, Res, Shell, fold_case};
-use crate::value::{MapKind, Value, equals};
+use crate::value::{MapKind, Value};
 
 /// The operators that take the input as one collection (Pester's SupportsArrayInput); the others test each item.
 const WHOLE: &[&str] = &["be", "beexactly", "benullorempty", "contain", "havecount"];
@@ -59,10 +59,10 @@ pub fn should(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     // (What's tested: the input, or -ActualValue; the whole of it for the operators that take a collection, else
     // each item; none tests $null once, as Pester's do)
     let actuals: Vec<Value> = match (call.input, args.value("actual")) {
-        (_, Some(actual)) if WHOLE.contains(&op.as_str()) => vec![Value::List(actual.clone().into_items_keeping_null())],
+        (_, Some(actual)) if WHOLE.contains(&op.as_str()) => vec![Value::list(actual.clone().into_items_keeping_null())],
         (_, Some(actual)) => vec![actual.clone()],
         (Some(items), None) if items.is_empty() => vec![Value::Null],
-        (Some(items), None) if WHOLE.contains(&op.as_str()) => vec![Value::List(items)],
+        (Some(items), None) if WHOLE.contains(&op.as_str()) => vec![Value::list(items)],
         (Some(items), None) => items,
         (None, None) => vec![Value::Null],
     };
@@ -82,7 +82,7 @@ impl KeepNull for Value {
     /// `@($x)`: a list's items, else the value alone ($null too).
     fn into_items_keeping_null(self) -> Vec<Value> {
         match self {
-            Value::List(items) => items,
+            Value::List(items) => crate::value::owned(items).values,
             other => vec![other],
         }
     }
@@ -151,7 +151,7 @@ fn check(shell: &mut Shell, op: &str, actual: &Value, expected: &Value, negate: 
         }
         "contain" | "bein" => {
             let (collection, item) = if op == "contain" { (actual, expected) } else { (expected, actual) };
-            let found = collection.clone().into_items_keeping_null().iter().any(|i| equals(&fold_case(i.clone()), &fold_case(item.clone())));
+            let found = collection.clone().into_items_keeping_null().iter().any(|i| crate::value::equals_as_operator(&fold_case(i.clone()), &fold_case(item.clone())));
             match (found, negate, op) {
                 (true, false, _) | (false, true, _) => None,
                 (false, false, "contain") => Some(format!("Expected {} to be found in collection {},{because} but it was not found.", e(), a())),
@@ -273,6 +273,8 @@ fn throw(shell: &mut Shell, actual: &Value, negate: bool, because: &str, args: &
 /// Pester's ArraysAreEqual: both null or empty, or the same items (lists inside compared as lists), compared as
 /// `-eq` compares them (or `-ceq`).
 pub(crate) fn arrays_equal(first: &Value, second: &Value, exact: bool) -> bool {
+    // (A list holding itself, met again, is taken as equal there, so the comparison ends)
+    let (Some(_first), Some(_second)) = (crate::value::walk_into("pester-first", first), crate::value::walk_into("pester-second", second)) else { return true };
     let first = first.clone().into_items_keeping_null();
     let second = second.clone().into_items_keeping_null();
     let empty = |items: &[Value]| items.is_empty() || (items.len() == 1 && matches!(items[0], Value::Null));
@@ -286,7 +288,8 @@ fn same(a: &Value, b: &Value, exact: bool) -> bool {
     if matches!(a, Value::List(_)) || matches!(b, Value::List(_)) {
         return arrays_equal(a, b, exact);
     }
-    if exact { equals(b, a) } else { equals(&fold_case(b.clone()), &fold_case(a.clone())) }
+    // (As -eq compares: a hashtable or object only with itself)
+    if exact { crate::value::equals_as_operator(b, a) } else { crate::value::equals_as_operator(&fold_case(b.clone()), &fold_case(a.clone())) }
 }
 
 /// The index where two collections first differ.
@@ -297,8 +300,8 @@ fn difference(actual: &[Value], expected: &[Value], exact: bool) -> Option<usize
 /// `$($x)`: one item's list as the item.
 fn unrolled(value: &Value) -> Value {
     match value {
-        Value::List(items) if items.len() == 1 => items[0].clone(),
-        Value::List(items) if items.is_empty() => Value::Null,
+        Value::List(items) if items.borrow().len() == 1 => items.borrow()[0].clone(),
+        Value::List(items) if items.borrow().is_empty() => Value::Null,
         other => other.clone(),
     }
 }
@@ -306,22 +309,44 @@ fn unrolled(value: &Value) -> Value {
 /// Should -Be's (and -BeExactly's) message: the collections' lengths or where they differ, or the strings' first
 /// difference, or the values.
 fn be_message(actual: &Value, expected: &Value, exact: bool, because: &str) -> String {
+    // (A hashtable expected is a collection of itself to Pester, which compares it as one: a hashtable as an item)
+    if let Value::Map(map) = expected
+        && map.borrow().1.is_table()
+        && map.borrow().get("ToString").is_none()
+    {
+        let shown = |v: &Value| match v {
+            Value::Map(m) if m.borrow().1.is_table() => format!("@({})", nicely(v)),
+            other => nicely(other),
+        };
+        let length = match actual {
+            Value::List(items) => items.borrow().len(),
+            _ => 1,
+        };
+        if length != 1 {
+            return format!("Expected a collection @({}) with length 1,{because} but got a collection {} with length {length}.", nicely(expected), shown(actual));
+        }
+        return format!(
+            "Expected collections to be the same,{because} but they were different.\nCollection lengths are both 1.\nCollections differ at index 0.\nExpected: @({})\nBut was:  {}",
+            nicely(expected),
+            shown(actual)
+        );
+    }
     if let (Value::List(a), Value::List(e)) = (actual, expected) {
-        if a.len() != e.len() && !exact {
+        if a.borrow().len() != e.borrow().len() && !exact {
             return format!(
                 "Expected a collection {} with length {},{because} but got a collection {} with length {}.",
                 nicely(expected),
-                e.len(),
+                e.borrow().len(),
                 nicely(actual),
-                a.len()
+                a.borrow().len()
             );
         }
-        if a.len() == e.len()
-            && let Some(at) = difference(a, e, exact)
+        if a.borrow().len() == e.borrow().len()
+            && let Some(at) = difference(&a.borrow(), &e.borrow(), exact)
         {
             return format!(
                 "Expected collections to be the same,{because} but they were different.\nCollection lengths are both {}.\nCollections differ at index {at}.\nExpected: {}\nBut was:  {}",
-                e.len(),
+                e.borrow().len(),
                 nicely(expected),
                 nicely(actual)
             );
@@ -371,8 +396,9 @@ fn visible(text: &str) -> String {
 
 /// PowerShell's truth: a list of one is its item's.
 fn truthy(value: &Value) -> bool {
+    let Some(_walking) = crate::value::walk_into("pester-truthy", value) else { return true };
     match value {
-        Value::List(items) if items.len() == 1 => truthy(&items[0]),
+        Value::List(items) if items.borrow().len() == 1 => truthy(&items.borrow()[0]),
         other => other.truthy(),
     }
 }
@@ -381,10 +407,10 @@ fn truthy(value: &Value) -> bool {
 fn null_or_empty(actual: &Value) -> (bool, Value) {
     match actual {
         Value::Null => (true, Value::Null),
-        Value::List(items) if items.is_empty() => (true, actual.clone()),
-        Value::List(items) if items.len() == 1 => (one_empty(&items[0]), items[0].clone()),
+        Value::List(items) if items.borrow().is_empty() => (true, actual.clone()),
+        Value::List(items) if items.borrow().len() == 1 => (one_empty(&items.borrow()[0]), items.borrow()[0].clone()),
         Value::List(_) => (false, actual.clone()),
-        Value::Map(map) if map.1 == MapKind::Table => (map.0.is_empty(), actual.clone()),
+        Value::Map(map) if map.borrow().1.is_table() => (map.borrow().0.is_empty(), actual.clone()),
         other => (one_empty(other), other.clone()),
     }
 }
@@ -393,23 +419,24 @@ fn one_empty(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Str(s) => s.is_empty(),
-        Value::Map(map) if map.1 == MapKind::Table => map.0.is_empty(),
-        Value::List(items) => items.is_empty(),
+        Value::Map(map) if map.borrow().1.is_table() => map.borrow().0.is_empty(),
+        Value::List(items) => items.borrow().is_empty(),
         _ => false,
     }
 }
 
 /// The type PowerShell would name a value's.
-fn type_of(value: &Value) -> &'static str {
-    match value {
+fn type_of(value: &Value) -> String {
+    let name = match value {
         Value::Null => "<none>",
         Value::Str(_) => "string",
         Value::Int(n) if i32::try_from(*n).is_ok() => "int",
         Value::Int(_) => "long",
         Value::Float(_) => "double",
         Value::Bool(_) => "bool",
-        Value::List(_) => "System.Object[]",
-        Value::Map(map) if map.1 == MapKind::Table => "hashtable",
+        Value::List(items) => return items.borrow().type_name().to_string(),
+        Value::Map(map) if map.borrow().1 == MapKind::Table => "hashtable",
+        Value::Map(map) if map.borrow().1 == MapKind::Ordered => "System.Collections.Specialized.OrderedDictionary",
         Value::Map(_) => "System.Management.Automation.PSCustomObject",
         Value::File(f) if f.kind == crate::value::FileKind::Dir => "System.IO.DirectoryInfo",
         Value::File(_) => "System.IO.FileInfo",
@@ -417,12 +444,14 @@ fn type_of(value: &Value) -> &'static str {
         Value::Date(_) => "datetime",
         Value::Span(_) => "timespan",
         Value::Version(_) => "version",
-    }
+    };
+    name.to_string()
 }
 
 /// A value as Pester's messages show it (its Format-Nicely): $null, $true, 'text', <empty>, numbers, {blocks},
 /// @(lists).
 pub(crate) fn nicely(value: &Value) -> String {
+    let Some(_walking) = crate::value::walk_into("nicely", value) else { return "@(...)".into() };
     let was = crate::value::set_powershell_text(true);
     let text = match value {
         Value::Null => "$null".to_string(),
@@ -431,13 +460,13 @@ pub(crate) fn nicely(value: &Value) -> String {
         Value::Str(s) => format!("'{s}'"),
         Value::Date(d) => d.format("o"),
         Value::Block(b) => format!("{{{}}}", b.source),
-        Value::Map(map) if map.1 == MapKind::Table => "System.Collections.Hashtable".to_string(),
-        Value::Map(map) => format!("@{{{}}}", map.0.iter().map(|(k, v)| format!("{k}={}", v.to_text())).collect::<Vec<_>>().join("; ")),
+        Value::Map(map) if map.borrow().1.is_table() => map.borrow().1.type_name().to_string(),
+        Value::Map(map) => format!("@{{{}}}", map.borrow().0.iter().map(|(k, v)| format!("{k}={}", v.to_text())).collect::<Vec<_>>().join("; ")),
         // (A list of one value shows as the value's text, as Pester's Is-Value takes it)
-        Value::List(items) if items.len() == 1 && !matches!(items[0], Value::List(_) | Value::Map(_) | Value::Null) => items[0].to_text(),
+        Value::List(items) if items.borrow().len() == 1 && !matches!(items.borrow()[0], Value::List(_) | Value::Map(_) | Value::Null) => items.borrow()[0].to_text(),
         Value::List(items) => {
-            let shown: Vec<String> = items.iter().take(10).map(nicely).collect();
-            let more = if items.len() > 10 { format!(", ...{} more", items.len() - 10) } else { String::new() };
+            let shown: Vec<String> = items.borrow().iter().take(10).map(nicely).collect();
+            let more = if items.borrow().len() > 10 { format!(", ...{} more", items.borrow().len() - 10) } else { String::new() };
             format!("@({}{more})", shown.join(", "))
         }
         other => other.to_text(),

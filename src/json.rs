@@ -68,7 +68,7 @@ impl Reader {
                 self.space();
                 if self.peek() == Some('}') {
                     self.at += 1;
-                    return Ok(Value::Map(map));
+                    return Ok(Value::map(map));
                 }
                 loop {
                     self.space();
@@ -83,7 +83,7 @@ impl Reader {
                         Some(',') => self.at += 1,
                         Some('}') => {
                             self.at += 1;
-                            return Ok(Value::Map(map));
+                            return Ok(Value::map(map));
                         }
                         _ => return self.fail("needs ',' or '}'"),
                     }
@@ -95,7 +95,7 @@ impl Reader {
                 self.space();
                 if self.peek() == Some(']') {
                     self.at += 1;
-                    return Ok(Value::List(items));
+                    return Ok(Value::list(items));
                 }
                 loop {
                     self.space();
@@ -105,7 +105,7 @@ impl Reader {
                         Some(',') => self.at += 1,
                         Some(']') => {
                             self.at += 1;
-                            return Ok(Value::List(items));
+                            return Ok(Value::list(items));
                         }
                         _ => return self.fail("needs ',' or ']'"),
                     }
@@ -196,62 +196,110 @@ impl Reader {
 
 /// A value as JSON, indented by two spaces when `pretty`.
 pub fn write(value: &Value, pretty: bool) -> String {
-    let mut out = String::new();
-    write_into(value, pretty, 0, &mut out);
-    out
+    write_to_depth(value, pretty, None).0
 }
 
-fn write_into(value: &Value, pretty: bool, depth: usize, out: &mut String) {
-    let indent = |out: &mut String, depth: usize| {
-        if pretty {
-            out.push('\n');
-            out.push_str(&"  ".repeat(depth));
+/// A value as JSON, as `write` gives it, with lists and maps more than `depth` levels in written as their text (as
+/// ConvertTo-Json's -Depth cuts them), and whether any was.
+pub fn write_to_depth(value: &Value, pretty: bool, depth: Option<usize>) -> (String, bool) {
+    let mut writer = Writer { pretty, most: depth, within: Vec::new(), cut: false, out: String::new() };
+    writer.write(value, 0);
+    (writer.out, writer.cut)
+}
+
+/// JSON being written: `within` are the lists and maps the value written is inside, so one holding itself (as a
+/// translated script's hashtable can) is written as its .NET type's name there rather than without end.
+struct Writer {
+    pretty: bool,
+    most: Option<usize>,
+    within: Vec<*const ()>,
+    cut: bool,
+    out: String,
+}
+
+impl Writer {
+    fn indent(&mut self, depth: usize) {
+        if self.pretty {
+            self.out.push('\n');
+            self.out.push_str(&"  ".repeat(depth));
         }
-    };
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(n) => out.push_str(&n.to_string()),
-        Value::Float(f) if f.is_finite() => out.push_str(&float_text(*f)),
-        Value::Float(_) => out.push_str("null"),
-        Value::Str(s) => quote_into(s, out),
-        Value::File(f) => quote_into(&path_text(&f.path), out),
-        Value::Block(b) => quote_into(&b.source, out),
-        Value::Date(d) => quote_into(&d.format("o"), out),
-        Value::Span(_) | Value::Version(_) => quote_into(&value.to_text(), out),
-        Value::List(items) => {
-            if items.is_empty() {
-                out.push_str("[]");
+    }
+
+    fn write(&mut self, value: &Value, depth: usize) {
+        let at = match value {
+            Value::List(items) => Some(std::rc::Rc::as_ptr(items).cast::<()>()),
+            Value::Map(map) => Some(std::rc::Rc::as_ptr(map).cast::<()>()),
+            _ => None,
+        };
+        if let Some(at) = at {
+            // (Deeper than -Depth: its text, as PowerShell writes it)
+            if self.most.is_some_and(|most| depth > most) {
+                self.cut = true;
+                quote_into(&value.to_text(), &mut self.out);
                 return;
             }
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                indent(out, depth + 1);
-                write_into(item, pretty, depth + 1, out);
-            }
-            indent(out, depth);
-            out.push(']');
-        }
-        Value::Map(map) => {
-            if map.0.is_empty() {
-                out.push_str("{}");
+            // (Without a depth, a list or map holding itself is written once; with one, the depth ends it, as in PowerShell)
+            if self.most.is_none() && self.within.contains(&at) {
+                let name = match value {
+                    Value::Map(map) => map.borrow().1.type_name().to_string(),
+                    Value::List(items) => items.borrow().type_name().to_string(),
+                    _ => String::new(),
+                };
+                quote_into(&name, &mut self.out);
                 return;
             }
-            out.push('{');
-            for (i, (key, item)) in map.0.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+        }
+        match value {
+            Value::Null => self.out.push_str("null"),
+            Value::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            Value::Int(n) => self.out.push_str(&n.to_string()),
+            Value::Float(f) if f.is_finite() => self.out.push_str(&float_text(*f)),
+            Value::Float(_) => self.out.push_str("null"),
+            Value::Str(s) => quote_into(s, &mut self.out),
+            Value::File(f) => quote_into(&path_text(&f.path), &mut self.out),
+            Value::Block(b) => quote_into(&b.source, &mut self.out),
+            Value::Date(d) => quote_into(&d.format("o"), &mut self.out),
+            Value::Span(_) | Value::Version(_) => quote_into(&value.to_text(), &mut self.out),
+            Value::List(items) => {
+                let items = items.borrow();
+                if items.is_empty() {
+                    self.out.push_str("[]");
+                    return;
                 }
-                indent(out, depth + 1);
-                quote_into(key, out);
-                out.push_str(if pretty { ": " } else { ":" });
-                write_into(item, pretty, depth + 1, out);
+                self.within.extend(at);
+                self.out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.indent(depth + 1);
+                    self.write(item, depth + 1);
+                }
+                self.indent(depth);
+                self.out.push(']');
+                self.within.pop();
             }
-            indent(out, depth);
-            out.push('}');
+            Value::Map(map) => {
+                let map = map.borrow();
+                if map.0.is_empty() {
+                    self.out.push_str("{}");
+                    return;
+                }
+                self.within.extend(at);
+                self.out.push('{');
+                for (i, (key, item)) in map.0.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.indent(depth + 1);
+                    quote_into(key, &mut self.out);
+                    self.out.push_str(if self.pretty { ": " } else { ":" });
+                    self.write(item, depth + 1);
+                }
+                self.indent(depth);
+                self.out.push('}');
+                self.within.pop();
+            }
         }
     }
 }
@@ -332,7 +380,7 @@ mod tests {
         let value = read(" [false, true, null, -1.5e2, 7, \"\\t\\r\\b\\f\\/\\u00e9\\ud83d\\ude00\", [], {}] ").unwrap();
         assert_eq!(
             value,
-            Value::List(vec![Value::Bool(false), Value::Bool(true), Value::Null, Value::Float(-150.0), Value::Int(7), Value::from("\t\r\u{8}\u{c}/é😀"), Value::List(vec![]), Value::Map(Map::new())])
+            Value::list(vec![Value::Bool(false), Value::Bool(true), Value::Null, Value::Float(-150.0), Value::Int(7), Value::from("\t\r\u{8}\u{c}/é😀"), Value::list(vec![]), Value::map(Map::new())])
         );
     }
 
@@ -364,7 +412,7 @@ mod tests {
         let date = crate::clock::Date::utc(0);
         let file = crate::value::FileInfo { name: "f".into(), path: "/x/f".into(), kind: crate::value::FileKind::File, size: 0, modified: None };
         let block = crate::parser::parse("echo hi").unwrap();
-        let values = Value::List(vec![
+        let values = Value::list(vec![
             Value::Float(f64::NAN),
             Value::Float(2.5),
             Value::File(std::rc::Rc::new(file)),
@@ -372,9 +420,40 @@ mod tests {
             Value::Span(90.0),
             Value::Version(vec![1, 2]),
             Value::Block(std::rc::Rc::new(block)),
-            Value::List(vec![]),
+            Value::list(vec![]),
             Value::from("\r\t"),
         ]);
         assert_eq!(write(&values, false), format!("[null,2.5,{},\"1970-01-01T00:00:00.0000000+00:00\",\"00:01:30\",\"1.2\",\"echo hi\",[],\"\\r\\t\"]", quote(&path_text(std::path::Path::new("/x/f")))));
     }
+
+    /// A map holding itself (as a translated script's hashtable can) is written with its .NET type's name where it
+    /// meets itself again, not without end.
+    #[test]
+    fn a_map_holding_itself_is_written_once() {
+        let map = Value::map(crate::value::Map::table());
+        if let Value::Map(held) = &map {
+            held.borrow_mut().insert("Me", map.clone());
+            held.borrow_mut().insert("V", Value::Int(1));
+        }
+        assert_eq!(write(&map, false), "{\"Me\":\"System.Collections.Hashtable\",\"V\":1}");
+        let list = Value::list(vec![Value::Int(1)]);
+        if let Value::List(held) = &list {
+            held.borrow_mut().push(list.clone());
+        }
+        assert_eq!(write(&list, false), "[1,\"System.Object[]\"]");
+    }
+
+
+    /// Written to a depth, a list or map more levels in than it is written as its text, and the writing says so.
+    #[test]
+    fn past_its_depth_a_value_is_written_as_its_text() {
+        let inner = Value::list(vec![Value::Int(1), Value::Int(2)]);
+        let mut map = crate::value::Map::table();
+        map.insert("a", Value::list(vec![inner.clone()]));
+        let value = Value::map(map);
+        assert_eq!(write_to_depth(&value, false, Some(1)), ("{\"a\":[\"1 2\"]}".to_string(), true));
+        assert_eq!(write_to_depth(&value, false, Some(2)), ("{\"a\":[[1,2]]}".to_string(), false));
+        assert_eq!(write_to_depth(&value, false, None), ("{\"a\":[[1,2]]}".to_string(), false));
+    }
+
 }

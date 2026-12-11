@@ -41,7 +41,7 @@ fn set_turns_stopping_at_failures_on_and_off() {
 fn help_lists_commands_and_says_how_to_use_one() {
     let (out, _, _) = run(&temp_dir("sys"), "help; ls --help");
     assert!(out.contains("  cd             Changes the folder"));
-    assert!(out.ends_with("ls [-a] [-l] [-R] [--depth n] [--dirs] [--files] [--hidden] [--filter pattern] [--name] [paths]\n  Files and folders, as file values: -a with hidden ones (--hidden only those), -l in long form, -R in every folder below\n"));
+    assert!(out.ends_with("ls [-a] [-l] [-R] [-d] [--depth n] [--dirs] [--files] [--hidden] [--filter pattern] [--name] [paths]\n  Files and folders, as file values: -a with hidden ones (--hidden only those), -l in long form, -R in every folder below, -d folders named themselves rather than what they hold\n"));
 }
 
 #[test]
@@ -149,7 +149,8 @@ fn splat_gives_a_maps_entries_and_a_lists_items_as_words() {
 fn transcript_keeps_what_the_shell_writes_until_stopped() {
     let dir = temp_dir("transcript");
     let (out, err, code) = run(&dir, "transcript start logs/t.txt | ignore; echo kept; print shown; print -c red colored; transcript stop; echo not-kept; transcript start -a logs/t.txt; echo added; transcript stop");
-    let path = crate::value::path_text(&dir.join("logs/t.txt"));
+    // (Joined part by part: the shell writes the path tidied, with the separator of the computer it runs on)
+    let path = crate::value::path_text(&dir.join("logs").join("t.txt"));
     assert_eq!((out.as_str(), err.as_str(), code), (format!("kept\nshown\n\x1b[91mcolored\x1b[0m\nnot-kept\nTranscript started, output file is {path}\nadded\n").as_str(), "", 0));
     let kept = std::fs::read_to_string(dir.join("logs/t.txt")).unwrap();
     // (Kept without the terminal's colors)

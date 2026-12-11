@@ -37,6 +37,11 @@ fn expressions_compare_and_compute() {
 fn operators_ending_in_i_compare_text_ignoring_case() {
     assert_eq!(out("\"MyFiCDN\" eqi \"myficdn\"; \"a\" nei \"A\"; \"b\" gti \"A\"; \"B\" lti \"a\"; \"a\" lei \"A\"; \"a\" gei \"B\"; 10 eqi \"10\""), "true\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\n");
     assert_eq!(out("\"X\" ini [\"x\", \"y\"]; \"X\" in [\"x\"]; \"Z\" not-ini [\"x\"]; \"NAME\" ini {name: 1}"), "true\nfalse\ntrue\ntrue\n");
+    // (Keys in a map, found in place: any case of either side, letters beyond ASCII too, and not-ini its opposite)
+    assert_eq!(
+        out("let m = {Alpha: 1, ÉCOLE: 2}; \"alpha\" ini $m; \"ALPHA\" ini $m; \"école\" ini $m; \"beta\" ini $m; \"Alpha\" not-ini $m; \"beta\" not-ini $m"),
+        "true\ntrue\ntrue\nfalse\nfalse\ntrue\n"
+    );
     assert_eq!(out("switch -i \"B\" { case \"b\" { echo matched } default { echo none } }; switch \"B\" { case \"b\" { echo matched } default { echo none } }"), "matched\nnone\n");
 }
 
@@ -174,6 +179,27 @@ fn an_if_switch_or_while_that_ran_nothing_succeeds() {
     let (_, _, code) = run(&temp_dir("shell"), "let i = 0; while $i < 1 { let i += 1; fail 2 2> /dev/null }");
     assert_eq!(code, 2);
     assert_eq!(out("if false { }; $?; while false { }; $?"), "0\n0\n");
+}
+
+/// A script marked as translated from PowerShell (`translate::POWERSHELL_MARK`, first or after a `#!` line) runs with
+/// PowerShell's behaviors, as its `.ps1` did, however it is run: on its own, called, or sourced; an unmarked one, or one
+/// with the mark further down, runs as Proxy Terminal's language (2026-12-11: a converted script printed true, not
+/// True, and exited with its last program's code, not 0).
+#[test]
+fn a_script_marked_as_translated_runs_with_powershells_behaviors() {
+    let dir = temp_dir("shell");
+    let body = "1 == 1\nlet m = {Name: 1}\n\"name\" ini $m\nfail 3\n";
+    std::fs::write(dir.join("marked.proxsh"), format!("# proxsh: powershell\n{body}")).unwrap();
+    std::fs::write(dir.join("shebang.proxsh"), format!("#!/usr/bin/env proxsh\n# Proxsh: PowerShell\n{body}")).unwrap();
+    std::fs::write(dir.join("plain.proxsh"), body).unwrap();
+    std::fs::write(dir.join("later.proxsh"), format!("# a note\n# proxsh: powershell\n{body}")).unwrap();
+    for (name, text, code) in [("marked", "True\nTrue\n", 0), ("shebang", "True\nTrue\n", 0), ("plain", "true\ntrue\n", 3), ("later", "true\ntrue\n", 3)] {
+        let (mut shell, out, _) = shell_in(&dir, programs());
+        assert_eq!(shell.run_file(&dir.join(format!("{name}.proxsh")), Vec::new()), code, "{name}");
+        assert_eq!(out.text(), text, "{name}");
+    }
+    let (out, _, _) = run(&dir, "./marked.proxsh; source ./marked.proxsh; 1 == 1");
+    assert_eq!(out, "True\nTrue\nTrue\nTrue\ntrue\n");
 }
 
 /// A PowerShell script run on its own exits 0 when it ends without `exit`, as `pwsh -File` does, whatever its last
@@ -629,4 +655,13 @@ fn dates_are_shown_as_the_computer_the_shell_runs_on_shows_them() {
         let line = header.lines().find(|l| l.starts_with("# Date/Time : ")).unwrap_or_default();
         assert_eq!(space_before_am_pm(line), Some(space), "{os}: {line:?}");
     }
+}
+
+/// Proxy Terminal's own scripts keep values as values: a list or map held by two variables, an item and a function's
+/// parameter is copied when one of them is changed, so the others keep what they had (translated PowerShell shares
+/// them instead).
+#[test]
+fn values_in_proxy_terminals_own_scripts_are_copied_when_changed() {
+    let script = "let a = {x: {y: 1}, l: [1, 2]}\nlet b = $a\nlet b.x.y = 2\nlet b.l[0] = 9\nlet b.l += [3]\necho $a.x.y ($a.l | join ,) $b.x.y ($b.l | join ,)\nlet items = [{d: false}]\nfor i in $items { let i.d = true }\necho $items[0].d\nfn set-it(h) { let h.X = 9 }\nlet m = {}\nset-it $m\necho ($m.X == null)\nlet l = [1]\nlet l2 = $l\nvar-set l2 += ([2])\nvar-shift l2 | ignore\necho ($l | join ,) ($l2 | join ,)\nlet c = {k: {v: 1}}\nlet c2 = $c\nvar-set c2 \"k\" \"v\" = 5\necho $c.k.v $c2.k.v";
+    assert_eq!(out(script), "1 1,2 2 9,2,3\nfalse\ntrue\n1 2\n1 5\n");
 }

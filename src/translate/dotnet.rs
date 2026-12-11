@@ -104,6 +104,17 @@ pub fn short_type(ty: &str) -> String {
     base.rsplit('.').next().unwrap_or(base).to_lowercase()
 }
 
+/// `list`'s `--of` for a typed array (`int[]` is ``System.Int32[]``), so it's named as its type.
+fn array_of(ty: &str) -> String {
+    let element = ty.trim_end_matches("[]");
+    format!(" --of {}", quote(&format!("{}[]", crate::value::dotnet_type_name(element))))
+}
+
+/// `list`'s `--of` for a collection a type names (``System.Collections.Generic.List`1[System.Int32]``), when it's one.
+fn collection_of(ty: &str) -> String {
+    crate::value::collection_type(ty).map(|t| format!(" --of {}", quote(&t))).unwrap_or_default()
+}
+
 /// What a type makes, when it's one the translation keeps in a variable.
 pub fn kind_of_type(ty: &str, args: &[Expr]) -> Option<Kind> {
     let ignore = args.iter().any(|a| matches!(a, Expr::Static(_, n) if n.to_lowercase().contains("ignorecase")));
@@ -332,6 +343,8 @@ impl Emitter {
                 Some(Expr::Cast(ty, _)) if matches!(short_type(ty).as_str(), "datetime" | "datetimeoffset") => Some(Kind::Date),
                 Some(Expr::Cast(ty, _)) => kind_of_type(ty, &[]).filter(|k| matches!(k, Kind::Regex { .. } | Kind::List { .. })),
                 Some(Expr::Hash { .. }) => Some(Kind::Dict { generic: false }),
+                // (Another variable holding the collection: the same one, so its methods are the collection's)
+                Some(other @ Expr::Var(_)) => self.kind_of(other),
                 Some(Expr::StaticInvoke(ty, method, _)) if short_type(ty) == "datetime" && matches!(method.to_lowercase().as_str(), "parse" | "parseexact") => Some(Kind::Date),
                 Some(Expr::Static(ty, name)) if short_type(ty) == "datetime" && matches!(name.to_lowercase().as_str(), "now" | "utcnow" | "today") => Some(Kind::Date),
                 Some(Expr::Invoke(on, method, _)) if method.eq_ignore_ascii_case("CreateShortcut") && self.kind_of(on) == Some(Kind::ComShell) => Some(Kind::Shortcut),
@@ -490,7 +503,7 @@ impl Emitter {
             // (ArrayList's Add gives the index the item was added at)
             (Kind::List { generic: false }, "add", 1) => Ex::atom(format!("(var-set {name} += ([{}]); ${name}.count - 1)", self.expr(&args[0]).text)),
             (Kind::List { .. }, "indexof", 1) => Ex::atom(format!("(index-of {first} ${name})")),
-            (Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. }, "toarray", 0) => Ex::atom(format!("${name}")),
+            (Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. }, "toarray", 0) => Ex::atom(format!("(clone --to-array ${name})")),
             (Kind::Builder, "tostring", 0) => Ex::atom(format!("${name}")),
             (Kind::Dict { .. }, "containskey", 1) => {
                 let key = self.expr(&args[0]).wrapped();
@@ -553,28 +566,34 @@ impl Emitter {
             return None;
         }
         let path = self.target(target)?;
-        let name = path.clone();
         let items = |s: &mut Self| args.iter().map(|a| s.expr(a).text).collect::<Vec<_>>();
-        let text = self.changed(kind.as_ref(), &lower, args, &path, &name, items)?;
-        // (A variable changed where it is, not as a new one of the function changing it: a .NET collection is the
-        // same one in every scope, 2026-12-10: a list a function added to, made in a test file's BeforeAll, was
-        // still empty after)
-        if !path.contains(['.', '[']) {
-            for op in ["+=", "="] {
-                if let Some(rest) = text.strip_prefix(&format!("let {path} {op} ")) {
-                    return Some(format!("var-set {path} {op} ({rest})"));
-                }
+        let set = self.var_set(target)?;
+        let text = self.changed(kind.as_ref(), &lower, args, &path, &set, items)?;
+        // (A variable, or its part, changed where it is, not as a new one of the function changing it: a .NET
+        // collection is the same one in every scope, 2026-12-10: a list a function added to, made in a test file's
+        // BeforeAll, was still empty after; and the same one for every variable, item and parameter holding it, so
+        // `$c = $crates[$name]; $c.Licences.Add(...)` adds to the crate's list)
+        for op in ["+=", "="] {
+            if let Some(rest) = text.strip_prefix(&format!("let {path} {op} ")) {
+                return Some(format!("{set} {op} ({rest})"));
             }
         }
         Some(text)
     }
 
-    /// The statement a changing method is, as a `let` of the variable (or its part) it changes.
-    fn changed(&mut self, kind: Option<&Kind>, lower: &str, args: &[Expr], path: &str, name: &str, items: impl Fn(&mut Self) -> Vec<String>) -> Option<String> {
+    /// `var-set` with a changing method's target: its variable and the keys and indexes of its part.
+    pub(super) fn var_set(&mut self, target: &Expr) -> Option<String> {
+        let (name, keys) = self.target_keys(target)?;
+        Some(std::iter::once(format!("var-set {name}")).chain(keys).collect::<Vec<_>>().join(" "))
+    }
+
+    /// The statement a changing method is, as a `let` of the variable (or its part) it changes; `set` is the
+    /// `var-set` that changes it in place.
+    fn changed(&mut self, kind: Option<&Kind>, lower: &str, args: &[Expr], path: &str, set: &str, items: impl Fn(&mut Self) -> Vec<String>) -> Option<String> {
         Some(match (kind, lower, args.len()) {
             (Some(Kind::Set { ignore_case }), "add", 1) => {
                 let item = self.word(&args[0]);
-                format!("var-add-unique{} {name} {item} | ignore", if *ignore_case { " -i" } else { "" })
+                format!("var-add-unique{} {path} {item} | ignore", if *ignore_case { " -i" } else { "" })
             }
             (Some(Kind::Dict { .. }), "remove", 1) => {
                 let key = self.expr(&args[0]).wrapped();
@@ -584,7 +603,7 @@ impl Emitter {
             (Some(Kind::Set { .. } | Kind::List { .. }), "remove", 1) => {
                 let item = self.word(&args[0]);
                 let i = if matches!(kind, Some(Kind::Set { ignore_case: true })) { " -i" } else { "" };
-                format!("var-remove{i} {name} {item} | ignore")
+                format!("var-remove{i} {path} {item} | ignore")
             }
             (Some(Kind::Builder), "append", 1) => format!("let {path} += (str {})", self.expr(&args[0]).wrapped()),
             (Some(Kind::Builder), "appendline", 0) => format!("let {path} += \"\\n\""),
@@ -609,7 +628,7 @@ impl Emitter {
                 let at = self.expr(&args[0]).wrapped();
                 let item = self.expr(&args[1]).wrapped();
                 let list = format!("(${path} | first {at} --keep-nulls | list) + [{item}] + (${path} | skip {at} --keep-nulls | list)");
-                let set = if path.contains(['.', '[']) { format!("let {path} = {list}") } else { format!("var-set {path} = ({list})") };
+                let set = format!("{set} = ({list})");
                 format!("if (is-type ${path} \"string\") {{ (${path} | substr 0 {at}) + (str {item}) + (${path} | substr {at}) }} else {{ {set} }}")
             }
             (_, "insert", 2) => {
@@ -624,8 +643,8 @@ impl Emitter {
                 let at = self.expr(&args[0]).wrapped();
                 format!("let {path} = (${path} | first {at} --keep-nulls | list) + (${path} | skip ({at} + 1) --keep-nulls | list)")
             }
-            (Some(Kind::Queue), "dequeue", 0) => format!("var-shift {name} | ignore"),
-            (Some(Kind::Stack), "pop", 0) => format!("var-pop {name} | ignore"),
+            (Some(Kind::Queue), "dequeue", 0) => format!("var-shift {path} | ignore"),
+            (Some(Kind::Stack), "pop", 0) => format!("var-pop {path} | ignore"),
             _ => return None,
         })
     }
@@ -723,13 +742,13 @@ impl Emitter {
                 }
                 one(format!("netsh {}{}{redirects}", words.join(" "), quiet(&b)))
             }
-            "invoke-webrequest" | "iwr" | "curl" | "wget" | "invoke-restmethod" | "irm" if matches!(args, [Arg::Value(Expr::Splat(_))]) => {
+            "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" if matches!(args, [Arg::Value(Expr::Splat(_))]) => {
                 // (Its parameters splatted from a map: fetch reads them from the map as it runs)
                 let Some(Arg::Value(Expr::Splat(name))) = args.first() else { unreachable!("matched") };
                 let how = if matches!(lower, "invoke-restmethod" | "irm") { "--rest" } else { "--full" };
                 one(format!("fetch {how} --params ${}{redirects}", self.var_name(name)))
             }
-            "invoke-webrequest" | "iwr" | "curl" | "wget" | "invoke-restmethod" | "irm" => {
+            "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
                 let rest = matches!(lower, "invoke-restmethod" | "irm");
                 let b = self.bind(
                     if rest { "Invoke-RestMethod" } else { "Invoke-WebRequest" },
@@ -1039,7 +1058,7 @@ impl Emitter {
                     },
                     "utf8encoding" | "asciiencoding" | "unicodeencoding" => format!("echo {}", quote(short.trim_end_matches("encoding"))),
                     _ => match kind_of_type(&ty, &[]) {
-                        Some(Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. }) => "list".into(),
+                        Some(Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. }) => format!("list{}", collection_of(&ty)),
                         Some(Kind::Builder) => "echo \"\"".into(),
                         Some(Kind::Dict { .. }) => "from-json \"{}\"".into(),
                         Some(Kind::Hasher(_)) => "echo ({Key: []})".into(),
@@ -1441,7 +1460,7 @@ impl Emitter {
             ("path", "changeextension", 2) => {
                 let path = w(0);
                 let ext = self.expr(&args[1]).wrapped();
-                Ex::op(format!("(join-path (dirname {path}) (basename --stem {path})) + (if {ext} == null {{ \"\" }} else if ({ext} | starts-with \".\") {{ {ext} }} else {{ \".\" + {ext} }})"))
+                Ex::op(format!("(join-path (dirname {path}) (basename --stem {path})) + (if null == {ext} {{ \"\" }} else if ({ext} | starts-with \".\") {{ {ext} }} else {{ \".\" + {ext} }})"))
             }
             ("path", "hasextension", 1) => Ex::op(format!("(basename --ext {}) != \"\"", w(0))),
             ("path", "getpathroot", 1) => Ex::atom(format!("(full-path --root {})", w(0))),
@@ -1570,7 +1589,7 @@ impl Emitter {
                 if ignore {
                     Ex::atom(format!("(if {a} eqi {b} {{ 0 }} else if {a} lti {b} {{ -1 }} else {{ 1 }})"))
                 } else {
-                    Ex::atom(format!("(if {a} == {b} {{ 0 }} else if {a} lti {b} || ({a} eqi {b} && {a} > {b}) {{ -1 }} else {{ 1 }})"))
+                    Ex::atom(format!("(if {a} == {b} {{ 0 }} else if {a} < {b} {{ -1 }} else {{ 1 }})"))
                 }
             }
             ("char", "isdigit", 1) => Ex::op(format!("(str {}) =~ '^\\d$'", w(0))),
@@ -1587,9 +1606,10 @@ impl Emitter {
                 let kind = kind_of_type(ty, args);
                 if method == "new" {
                     return Some(match kind? {
-                        Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. } => match args.iter().find(|a| !matches!(a, Expr::Static(..) | Expr::Int(_))) {
-                            Some(items) => Ex::atom(format!("({} | list)", self.expr(items).wrapped())),
-                            None => Ex::atom("[]"),
+                        Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. } => match (args.iter().find(|a| !matches!(a, Expr::Static(..) | Expr::Int(_))), collection_of(ty)) {
+                            (Some(items), of) => Ex::atom(format!("({} | list{of})", self.expr(items).wrapped())),
+                            (None, of) if of.is_empty() => Ex::atom("[]"),
+                            (None, of) => Ex::atom(format!("(list{of})")),
                         },
                         Kind::Builder => match args.first().filter(|a| !matches!(a, Expr::Int(_))) {
                             Some(text) => Ex::atom(format!("(str {})", self.expr(text).wrapped())),
@@ -1643,11 +1663,14 @@ impl Emitter {
             }
             ("compareto", 1) => {
                 let other = self.expr(&args[0]).wrapped();
-                // (Ordered as .NET's culture orders text, small letters before capitals, as [string]::Compare is)
-                Ex::atom(format!("(if {base} == {other} {{ 0 }} else if {base} lti {other} || ({base} eqi {other} && {base} > {other}) {{ -1 }} else {{ 1 }})"))
+                // (Ordered as .NET's culture orders text, small letters before capitals, as `<` orders text in a translated script)
+                Ex::atom(format!("(if {base} == {other} {{ 0 }} else if {base} < {other} {{ -1 }} else {{ 1 }})"))
             }
             ("tochararray", 0) => Ex::atom(format!("(chars {base})")),
-            ("normalize", 0) | ("clone", 0) | ("toarray", 0) => Ex::atom(base.to_string()),
+            ("normalize", 0) => Ex::atom(base.to_string()),
+            // (A new list or map holding the same items, so changing it leaves the one it came from as it was)
+            ("clone", 0) => Ex::atom(format!("(clone {base})")),
+            ("toarray", 0) => Ex::atom(format!("(clone --to-array {base})")),
             ("getipproperties", 0) => Ex::atom(base.to_string()),
             ("totitlecase", 1) => Ex::atom(format!("(title-case {})", w(0))),
             _ => return None,
@@ -1676,15 +1699,20 @@ impl Emitter {
                 _ => Ex::atom(format!("(char {})", text(self))),
             },
             "char[]" => Ex::atom(format!("(chars {})", text(self))),
-            "double[]" | "decimal[]" | "float[]" | "single[]" => Ex::atom(format!("({} | each {{ float $it }} | list)", text(self))),
+            // (A typed array is its own type, `Double[]`, and a collection its own, as GetType names them)
+            "double[]" | "decimal[]" | "float[]" | "single[]" => Ex::atom(format!("({} | each {{ float $it }} | list{})", text(self), array_of(lower))),
             // (Each item refused out of the type's range, as the cast of one is)
             "int[]" | "long[]" | "int64[]" | "int32[]" | "byte[]" => {
                 let element = super::whole_type(short.trim_end_matches("[]")).flatten();
-                Ex::atom(format!("({} | each {{ {} }} | list)", text(self), super::whole_cast(element, "$it").trim_start_matches('(').trim_end_matches(')')))
+                Ex::atom(format!("({} | each {{ {} }} | list{})", text(self), super::whole_cast(element, "$it").trim_start_matches('(').trim_end_matches(')'), array_of(lower)))
             }
-            "list" | "arraylist" | "hashset" | "queue" | "stack" => Ex::atom(format!("({} | list)", text(self))),
-            "string[]" | "object[]" | "psobject[]" | "hashtable[]" | "pscustomobject[]" => Ex::atom(format!("({} | list)", text(self))),
-            "bool[]" | "boolean[]" => Ex::atom(format!("({} | each {{ bool $it }} | list)", text(self))),
+            "list" | "arraylist" | "hashset" | "queue" | "stack" => {
+                let of = crate::value::collection_type(lower).map(|t| format!(" --of {}", quote(&t))).unwrap_or_default();
+                Ex::atom(format!("({} | list{of})", text(self)))
+            }
+            "object[]" => Ex::atom(format!("({} | list)", text(self))),
+            "string[]" | "psobject[]" | "hashtable[]" | "pscustomobject[]" => Ex::atom(format!("({} | list{})", text(self), array_of(lower))),
+            "bool[]" | "boolean[]" => Ex::atom(format!("({} | each {{ bool $it }} | list{})", text(self), array_of(lower))),
             "scriptblock" => Ex::atom(format!("(ps-block {})", text(self))),
             "ref" => match inner {
                 Expr::Var(v) => Ex::atom(format!("(ref-make {})", quote(&self.var_name(&v.name)))),

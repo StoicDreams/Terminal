@@ -4,7 +4,7 @@
 use crate::ast::*;
 use crate::builtins;
 use crate::system::{Input, Output, SharedWriter, Spawn, System};
-use crate::value::{Map, Value, compare, equals};
+use crate::value::{Map, Value, compare, equals, owned};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -345,7 +345,7 @@ impl Shell {
                 for (k, v) in &self.env {
                     map.insert(k.clone(), Value::Str(v.clone()));
                 }
-                return Value::Map(map);
+                return Value::map(map);
             }
             "os" => return Value::Str(self.system.os().into()),
             "pid" => return Value::Int(i64::from(self.system.pid())),
@@ -373,7 +373,7 @@ impl Shell {
             }
         }
         if name == "args" {
-            return Value::List(self.frames.last().map(|f| f.args.clone()).unwrap_or_default());
+            return Value::list(self.frames.last().map(|f| f.args.clone()).unwrap_or_default());
         }
         self.env_var(name).map(|v| Value::Str(v.to_string())).unwrap_or(Value::Null)
     }
@@ -412,11 +412,12 @@ impl Shell {
     }
 
     /// Sets a variable (`=`) or adds to it (`+=`) where it is (the innermost scope that has it), else in the innermost
-    /// scope, changing a list in place, as a .NET collection's Add changes it for every scope holding it.
-    pub fn change_var(&mut self, name: &str, op: AssignOp, value: Value) -> Res<()> {
+    /// scope, or the part of it `path` names (its keys and indexes), changing a list or map in place, as a .NET
+    /// collection's Add changes it for every scope holding it (and in a translated script for every copy).
+    pub fn change_var(&mut self, name: &str, path: &[Value], op: AssignOp, value: Value) -> Res<()> {
         let scope = (0..self.scopes.len()).rev().find(|&i| self.scopes[i].contains_key(name)).unwrap_or(self.scopes.len() - 1);
         let mut current = self.scopes[scope].get_mut(name).map(std::mem::take).unwrap_or(Value::Null);
-        let result = set_path(&mut current, &[], op, value);
+        let result = set_path(&mut current, path, op, value, Change::InPlace);
         put(&mut self.scopes[scope], name, current);
         result
     }
@@ -460,7 +461,7 @@ impl Shell {
                 }
                 // (A PowerShell command's list goes on as its items)
                 let items = match value {
-                    Value::List(items) if crate::value::powershell_text() => items,
+                    Value::List(items) if crate::value::powershell_text() => owned(items).values,
                     other => vec![other],
                 };
                 let Stream { rest, inner, error } = &mut **stream;
@@ -477,6 +478,7 @@ impl Shell {
                 // (A translated PowerShell script shows its values as PowerShell does: objects as tables and the like)
                 if crate::value::powershell_text() {
                     self.ps_format.windows = self.system.os() == "windows";
+                    self.ps_format.width = self.screen_width();
                     lines = self.ps_format.lines(&value);
                 } else {
                     value.display_lines(&mut lines);
@@ -499,6 +501,16 @@ impl Shell {
     }
 
     /// Writes text straight to the shell's output, as `print` does.
+    /// How wide the screen the shell writes to is: its terminal's width, or 80 when its output isn't a terminal (or is
+    /// a writer of the program building the shell in), as PowerShell's is then.
+    pub fn screen_width(&self) -> usize {
+        use std::io::IsTerminal;
+        match self.stdout {
+            Term::Process if std::io::stdout().is_terminal() => crate::term::width(),
+            _ => 80,
+        }
+    }
+
     pub fn write_out(&self, text: &str) {
         self.stdout.write(text.as_bytes());
         self.keep(text);
@@ -522,6 +534,12 @@ impl Shell {
             let plain = crate::builtins::strip_colors(text);
             let _ = file.write_all(plain.as_bytes());
         }
+    }
+
+    /// Whether a `try` is running what runs now, or the script stops at errors: a .NET method's failure then stops it
+    /// where a catch takes it, as PowerShell's exception does (else it's said and the script goes on).
+    pub(crate) fn stops_at_errors(&self) -> bool {
+        self.trying > 0 || self.options.stop_on_error
     }
 
     /// Stops with `Flow::Interrupted` once Ctrl+C was pressed (or the job stopped), clearing it as it's seen.
@@ -619,10 +637,16 @@ impl Shell {
 
     /// Runs a script file (`.proxsh`, or `.ps1` translated) as the program's own, with these arguments.
     pub fn run_file(&mut self, path: &Path, args: Vec<String>) -> i32 {
+        self.run_file_as(path, args, is_powershell(path))
+    }
+
+    /// Runs a script file as `run_file` does, read as PowerShell (translated) when `powershell`, whatever its name
+    /// ends with, as `pwsh -File` runs a file GitHub Actions wrote without one; else as Proxy Terminal's language.
+    pub fn run_file_as(&mut self, path: &Path, args: Vec<String>, powershell: bool) -> i32 {
         // (Whole, so $scriptdir is its folder however it was named)
         let whole = normalize(&self.cwd.join(path));
         let path = whole.as_path();
-        let (block, lines) = match load_script(path) {
+        let Script { block, lines, powershell } = match load_script_as(path, powershell) {
             Ok(loaded) => loaded,
             Err(message) => {
                 self.write_err(&format!("proxsh: {message}"));
@@ -631,7 +655,6 @@ impl Shell {
         };
         let scope = self.scopes.len() - 1;
         self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: args.into_iter().map(Value::Str).collect(), scope });
-        let powershell = is_powershell(path);
         let was = crate::value::set_powershell_text(powershell);
         let mut out = Out::Print;
         let code = match self.run_block(&block, &mut out) {
@@ -649,11 +672,11 @@ impl Shell {
 
     /// Runs a script in this scope (as `source` does), its own path and arguments known to it as a script's are.
     pub fn source_file(&mut self, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
-        let (block, lines) = load_script(path).map_err(Flow::Fail)?;
+        let Script { block, lines, powershell } = load_script(path).map_err(Flow::Fail)?;
         // (Sourced, it runs in its caller's scope: its script scope is the caller's)
         let scope = self.frames.last().map_or(0, |f| f.scope);
         self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, scope });
-        let was = crate::value::set_powershell_text(is_powershell(path));
+        let was = crate::value::set_powershell_text(powershell);
         let result = match self.run_block(&block, out) {
             Err(Flow::Return(_)) => Ok(()),
             other => other,
@@ -791,7 +814,7 @@ impl Shell {
             StmtKind::Params(params) => {
                 let args = self.frames.last().map(|f| f.args.clone()).unwrap_or_default();
                 let rest = self.bind(params, args, "the script")?;
-                self.set_var("args", Value::List(rest));
+                self.set_var("args", Value::list(rest));
                 Ok(())
             }
             StmtKind::Try { body, catch, finally } => {
@@ -885,7 +908,7 @@ impl Shell {
             self.get_var(&target.name)
         };
         let mut root = current;
-        let result = set_path(&mut root, &indexes, op, value);
+        let result = set_path(&mut root, &indexes, op, value, Change::Let);
         // (Put back even when the change failed, as it was taken out to be changed)
         if result.is_ok() || held_here {
             put(&mut self.scopes[scope], &target.name, root);
@@ -984,7 +1007,7 @@ impl Shell {
         // (A list a line gives puts out its items, as PowerShell's output does, so a function's lines make one list)
         for value in held.unwrap_or_default() {
             match value {
-                Value::List(items) => items.into_iter().for_each(|item| self.emit(out, item)),
+                Value::List(items) => owned(items).into_iter().for_each(|item| self.emit(out, item)),
                 other => self.emit(out, other),
             }
         }
@@ -1469,8 +1492,8 @@ impl Shell {
         let options = self.options;
         let result = (|| {
             let rest = self.bind(&def.params, args, &def.name)?;
-            self.set_var("args", Value::List(rest));
-            self.set_var("input", Value::List(input.unwrap_or_default()));
+            self.set_var("args", Value::list(rest));
+            self.set_var("input", Value::list(input.unwrap_or_default()));
             self.status = 0;
             self.unrolled(out, |shell, out| match shell.function_body(def, out) {
                 Ok(()) => Ok(()),
@@ -1560,7 +1583,7 @@ impl Shell {
             };
             self.set_var(&param.name, value);
         }
-        self.set_var("psbound", Value::Map(given));
+        self.set_var("psbound", Value::map(given));
         Ok(positional.collect())
     }
 
@@ -1568,7 +1591,7 @@ impl Shell {
         if self.calls >= MOST_CALLS {
             return Err(Flow::Error(format!("{}: scripts called each other more than {MOST_CALLS} deep", path.display())));
         }
-        let (block, lines) = match load_script(path) {
+        let Script { block, lines, powershell } = match load_script(path) {
             Ok(loaded) => loaded,
             Err(message) => {
                 return match self.untranslated_pwsh(path) {
@@ -1584,7 +1607,6 @@ impl Shell {
         self.calls += 1;
         let line = self.line;
         self.status = 0;
-        let powershell = is_powershell(path);
         let was = crate::value::set_powershell_text(powershell);
         // (A PowerShell script's $ErrorActionPreference and the like are its own, as PowerShell keeps them)
         let options = self.options;
@@ -1714,7 +1736,7 @@ impl Shell {
         let Out::Capture(values) = inner else { unreachable!("captured") };
         for value in values {
             match value {
-                Value::List(items) => items.into_iter().for_each(|item| self.emit(out, item)),
+                Value::List(items) => owned(items).into_iter().for_each(|item| self.emit(out, item)),
                 other => self.emit(out, other),
             }
         }
@@ -1827,11 +1849,15 @@ impl Shell {
             if let [WordPart::Expr(expr)] = word.parts.as_slice() {
                 let value = self.eval(expr)?;
                 // (A splat's words are arguments of their own, its -names flags, as PowerShell's @name gives them)
-                if let Value::Map(map) = &value
-                    && map.1 == crate::value::MapKind::Splat
-                    && let Some(Value::List(words)) = map.get("Splat")
-                {
-                    for word in words {
+                let words = match &value {
+                    Value::Map(map) if map.borrow().1 == crate::value::MapKind::Splat => match map.borrow().get("Splat") {
+                        Some(Value::List(words)) => Some(words.borrow().to_vec()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(words) = words {
+                    for word in words.iter() {
                         bare.push(matches!(word, Value::Str(s) if s.starts_with('-')));
                         values.push(word.clone());
                     }
@@ -1989,7 +2015,7 @@ impl Shell {
                 for item in items {
                     values.push(self.eval(item)?);
                 }
-                Value::List(values)
+                Value::list(values)
             }
             Expr::Map(entries) => {
                 let mut map = Map::table();
@@ -1997,7 +2023,7 @@ impl Shell {
                     let value = self.eval(value)?;
                     map.insert(key.clone(), value);
                 }
-                Value::Map(map)
+                Value::map(map)
             }
             Expr::Block(block) => Value::Block(block.clone()),
             Expr::Access(inner, path) => {
@@ -2023,6 +2049,23 @@ impl Shell {
 
     pub(crate) fn binary(&mut self, left: Value, op: BinOp, right: Value) -> Res<Value> {
         use crate::value::Number;
+        // (In a translated script a comparison with a list on its left is PowerShell's filter: the items for which it
+        // holds, as `$a -eq 1` gives every 1 in $a and `$a -ne $null` the items that aren't null)
+        if crate::value::powershell_text()
+            && let Value::List(items) = &left
+            && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Match | BinOp::NotMatch | BinOp::EqI | BinOp::NeI | BinOp::LtI | BinOp::GtI | BinOp::LeI | BinOp::GeI)
+        {
+            // (A list holding itself is filtered once: met again, it isn't kept)
+            let Some(_walking) = crate::value::walk_into("filter", &left) else { return Ok(Value::list(Vec::new())) };
+            let items = items.borrow().clone();
+            let mut kept = Vec::new();
+            for item in items {
+                if self.binary(item.clone(), op, right.clone())?.truthy() {
+                    kept.push(item);
+                }
+            }
+            return Ok(Value::list(kept));
+        }
         // (The operators ignoring case are their symbols' on text in small letters)
         let exact = match op {
             BinOp::EqI => Some(BinOp::Eq),
@@ -2035,6 +2078,18 @@ impl Shell {
             BinOp::NotInI => Some(BinOp::NotIn),
             _ => None,
         };
+        // (A key is looked for in the map itself: folding the map would copy every key and value for each look, 2026-12-11:
+        // a .proxsh counting with a map ran a third slower than its .ps1, whose maps aren't copied)
+        if let (BinOp::InI | BinOp::NotInI, Value::Map(map)) = (op, &right) {
+            let key = fold_case(left).to_text();
+            let map = map.borrow();
+            let found = if crate::value::powershell_text() {
+                map.get_loose(&key).is_some()
+            } else {
+                map.get(&key).is_some() || map.0.iter().any(|(k, _)| k.to_lowercase() == key)
+            };
+            return Ok(Value::Bool(found == (op == BinOp::InI)));
+        }
         if let Some(exact) = exact {
             return self.binary(fold_case(left), exact, fold_case(right));
         }
@@ -2060,8 +2115,8 @@ impl Shell {
             _ => {}
         }
         Ok(match op {
-            BinOp::Eq => Value::Bool(equals(&left, &right)),
-            BinOp::Ne => Value::Bool(!equals(&left, &right)),
+            BinOp::Eq => Value::Bool(crate::value::equals_as_operator(&left, &right)),
+            BinOp::Ne => Value::Bool(!crate::value::equals_as_operator(&left, &right)),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let Some(order) = compare(&left, &right) else {
                     return Err(Flow::Error(format!(
@@ -2095,16 +2150,18 @@ impl Shell {
                             map.insert(name.to_string(), Value::Str(group.as_str().to_string()));
                         }
                     }
-                    self.set_var("matches", Value::Map(map));
+                    self.set_var("matches", Value::map(map));
                 }
                 Value::Bool(matched == (op == BinOp::Match))
             }
             BinOp::In | BinOp::NotIn => {
                 let found = match &right {
-                    Value::List(items) => items.iter().any(|item| equals(item, &left)),
-                    Value::Map(map) => map.get(&left.to_text()).is_some(),
+                    Value::List(items) => items.borrow().iter().any(|item| crate::value::equals_as_operator(item, &left)),
+                    // (A translated script's keys are found ignoring case, as a hashtable's ContainsKey finds them)
+                    Value::Map(map) if crate::value::powershell_text() => map.borrow().get_loose(&left.to_text()).is_some(),
+                    Value::Map(map) => map.borrow().get(&left.to_text()).is_some(),
                     Value::Str(text) => text.contains(&left.to_text()),
-                    other => equals(other, &left),
+                    other => crate::value::equals_as_operator(other, &left),
                 };
                 Value::Bool(found == (op == BinOp::In))
             }
@@ -2115,7 +2172,7 @@ impl Shell {
                 if from.abs_diff(to) >= MOST_RANGE as u64 {
                     return Err(Flow::Error(format!("a range can have at most {MOST_RANGE} numbers")));
                 }
-                Value::List(if from <= to {
+                Value::list(if from <= to {
                     (from..=to).map(Value::Int).collect()
                 } else {
                     (to..=from).rev().map(Value::Int).collect()
@@ -2123,19 +2180,23 @@ impl Shell {
             }
             BinOp::Add => match (left, right) {
                 (Value::Str(a), b) => Value::Str(a + &b.to_text()),
-                (Value::List(mut a), Value::List(b)) => {
-                    a.extend(b);
-                    Value::List(a)
+                // (A new list or map, holding the items of both, as PowerShell's + makes)
+                (Value::List(a), Value::List(b)) => {
+                    let mut a = owned(a).values;
+                    a.extend(b.borrow().iter().cloned());
+                    Value::list(a)
                 }
-                (Value::List(mut a), b) => {
+                (Value::List(a), b) => {
+                    let mut a = owned(a).values;
                     a.push(b);
-                    Value::List(a)
+                    Value::list(a)
                 }
-                (Value::Map(mut a), Value::Map(b)) => {
-                    for (k, v) in b.0 {
-                        a.insert(k, v);
+                (Value::Map(a), Value::Map(b)) => {
+                    let mut a = owned(a);
+                    for (k, v) in b.borrow().0.iter() {
+                        a.insert(k.clone(), v.clone());
                     }
-                    Value::Map(a)
+                    Value::map(a)
                 }
                 (Value::Null, b) => b,
                 (a, b) => arithmetic(&a, &b, op)?,
@@ -2314,9 +2375,14 @@ pub fn values_text(values: &[Value]) -> String {
 
 /// A value as a program's arguments: a list as one each, null as none.
 fn program_args(value: Value, texts: &mut Vec<String>) {
+    // (A list holding itself gives its items once: where it's met again, as its type's name)
+    let Some(_walking) = crate::value::walk_into("program-args", &value) else {
+        texts.push("System.Object[]".into());
+        return;
+    };
     match value {
         Value::Null => {}
-        Value::List(items) => items.into_iter().for_each(|item| program_args(item, texts)),
+        Value::List(items) => owned(items).into_iter().for_each(|item| program_args(item, texts)),
         other => texts.push(other.to_text()),
     }
 }
@@ -2324,13 +2390,35 @@ fn program_args(value: Value, texts: &mut Vec<String>) {
 /// A value with its text in small letters (a list's and a map's keys and values too, a file as its path), for
 /// comparing ignoring case.
 pub fn fold_case(value: Value) -> Value {
-    match value {
+    fold_case_within(value, &mut Vec::new())
+}
+
+/// `fold_case` inside the lists and maps `within`: one holding itself (as a translated script's can) is kept as it is
+/// there, rather than folded without end.
+fn fold_case_within(value: Value, within: &mut Vec<*const ()>) -> Value {
+    let at = match &value {
+        Value::List(items) => Rc::as_ptr(items).cast::<()>(),
+        Value::Map(map) => Rc::as_ptr(map).cast::<()>(),
+        _ => std::ptr::null(),
+    };
+    if !at.is_null() && within.contains(&at) {
+        return value;
+    }
+    within.push(at);
+    let folded = match value {
         Value::Str(s) => Value::Str(s.to_lowercase()),
         Value::File(f) => Value::Str(crate::value::path_text(&f.path).to_lowercase()),
-        Value::List(items) => Value::List(items.into_iter().map(fold_case).collect()),
-        Value::Map(map) => Value::Map(Map(map.0.into_iter().map(|(k, v)| (k.to_lowercase(), fold_case(v))).collect(), map.1)),
+        Value::List(items) => Value::list(items.borrow().iter().map(|item| fold_case_within(item.clone(), within)).collect()),
+        // (A translated script's hashtable or object is equal only to itself, so it's kept as it is, not copied)
+        Value::Map(map) if crate::value::powershell_text() => Value::Map(map),
+        Value::Map(map) => {
+            let map = map.borrow();
+            Value::map(Map(map.0.iter().map(|(k, v)| (k.to_lowercase(), fold_case_within(v.clone(), within))).collect(), map.1))
+        }
         other => other,
-    }
+    };
+    within.pop();
+    folded
 }
 
 /// Sets a variable in a scope, its name copied only when it's new there.
@@ -2348,7 +2436,7 @@ pub fn collapse(mut values: Vec<Value>) -> Value {
     match values.len() {
         0 => Value::Null,
         1 => values.pop().expect("one"),
-        _ => Value::List(values),
+        _ => Value::list(values),
     }
 }
 
@@ -2392,74 +2480,126 @@ fn arithmetic(left: &Value, right: &Value, op: BinOp) -> Res<Value> {
     })
 }
 
+/// How a change to a variable, or to a part of it, is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// As `let` makes it: `+=` on a list held elsewhere too gives a new list, as PowerShell's `+=` makes a new array
+    Let,
+    /// As a .NET collection's own methods change it (`var-set`): the list or map itself, so in a translated script
+    /// every copy holding it sees it; `=` with a list or map puts its items in place of the ones there
+    InPlace,
+}
+
 /// Sets the part of `root` that `path` names, applying `op`.
-fn set_path(root: &mut Value, path: &[Value], op: AssignOp, value: Value) -> Res<()> {
+fn set_path(root: &mut Value, path: &[Value], op: AssignOp, value: Value, how: Change) -> Res<()> {
     let Some((first, rest)) = path.split_first() else {
-        let new = match op {
-            AssignOp::Set => value,
-            AssignOp::Add => {
-                let current = std::mem::replace(root, Value::Null);
-                match (current, value) {
-                    (Value::Str(a), b) => Value::Str(a + &b.to_text()),
-                    (Value::List(mut a), Value::List(b)) => {
-                        a.extend(b);
-                        Value::List(a)
-                    }
-                    (Value::List(mut a), b) => {
-                        a.push(b);
-                        Value::List(a)
-                    }
-                    (Value::Null, b) => b,
-                    // (A failure leaves the value as it was)
-                    (a, b) => match arithmetic(&a, &b, BinOp::Add) {
-                        Ok(sum) => sum,
-                        Err(e) => {
-                            *root = a;
-                            return Err(e);
-                        }
-                    },
-                }
-            }
-            AssignOp::Sub => arithmetic(root, &value, BinOp::Sub)?,
-            AssignOp::Mul => arithmetic(root, &value, BinOp::Mul)?,
-            AssignOp::Div => arithmetic(root, &value, BinOp::Div)?,
-        };
-        *root = new;
-        return Ok(());
+        return set_whole(root, op, value, how);
     };
-    match root {
-        Value::Null => {
-            *root = Value::Map(Map::new());
-            set_path(root, path, op, value)
-        }
-        Value::Map(map) => {
+    if matches!(root, Value::Null) {
+        *root = Value::map(Map::new());
+    }
+    // (In a translated script a list or map met on the way is changed where it is, for every copy holding it; it's
+    // taken from the one holding it before it's changed, so a map holding itself can be changed too)
+    let take_out = |child: &Value| !rest.is_empty() && matches!(child, Value::List(_) | Value::Map(_)) && crate::value::changes_shared();
+    let mut next = match root {
+        Value::Map(held) => {
+            crate::value::unshared(held);
+            let mut map = held.borrow_mut();
             let key = first.to_text();
             // (The entry changed where it is: the exact key, else one differing only in case, else a new one)
             let key = match map.0.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
                 true => key,
-                false => crate::value::powershell_name(map, &key).map(str::to_string).unwrap_or(key),
+                false => crate::value::powershell_name(&map, &key).map(str::to_string).unwrap_or(key),
             };
             let at = map.0.iter().position(|(k, _)| *k == key).or_else(|| map.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(&key)));
             match at {
-                Some(at) => set_path(&mut map.0[at].1, rest, op, value),
+                Some(at) if take_out(&map.0[at].1) => map.0[at].1.clone(),
+                Some(at) => return set_path(&mut map.0[at].1, rest, op, value, how),
                 None => {
                     let mut child = Value::Null;
-                    set_path(&mut child, rest, op, value)?;
+                    set_path(&mut child, rest, op, value, how)?;
                     map.0.push((key, child));
-                    Ok(())
+                    return Ok(());
                 }
             }
         }
-        Value::List(items) => {
+        Value::List(held) => {
+            crate::value::unshared(held);
+            let mut items = held.borrow_mut();
             let Some(i) = first.as_int() else { return Err(Flow::Error("a list's index is a number".into())) };
             let i = if i < 0 { items.len() as i64 + i } else { i };
-            let Some(item) = usize::try_from(i).ok().and_then(|i| items.get_mut(i)) else {
+            let Some(at) = usize::try_from(i).ok().filter(|at| *at < items.len()) else {
                 return Err(Flow::Error(format!("index {i} is outside the list")));
             };
-            set_path(item, rest, op, value)
+            if !take_out(&items[at]) {
+                return set_path(&mut items[at], rest, op, value, how);
+            }
+            items[at].clone()
         }
-        other => Err(Flow::Error(format!("can't set a part of a {}", other.type_name()))),
-    }
+        other => return Err(Flow::Error(format!("can't set a part of a {}", other.type_name()))),
+    };
+    set_path(&mut next, rest, op, value, how)
+}
+
+/// Sets or changes a whole value (a variable's, or a part of one), applying `op`.
+fn set_whole(root: &mut Value, op: AssignOp, value: Value, how: Change) -> Res<()> {
+    let new = match op {
+        AssignOp::Set => match (&mut *root, value) {
+            // (A collection's Clear, Sort, Remove and the like: its items replaced where it is)
+            (Value::List(held), Value::List(items)) if how == Change::InPlace => {
+                // (Its items replaced, it stays the collection it is)
+                let items = items.borrow().to_vec();
+                crate::value::unshared(held);
+                held.borrow_mut().values = items;
+                return Ok(());
+            }
+            (Value::Map(held), Value::Map(map)) if how == Change::InPlace => {
+                // (Its entries replaced, it stays the kind of map it is: a hashtable, an ordered dictionary ...)
+                let map = map.borrow().0.clone();
+                crate::value::unshared(held);
+                held.borrow_mut().0 = map;
+                return Ok(());
+            }
+            (_, value) => value,
+        },
+        AssignOp::Add => {
+            if let Value::List(held) = root {
+                let more = match &value {
+                    Value::List(items) => items.borrow().to_vec(),
+                    other => vec![other.clone()],
+                };
+                // (Added where it is when nothing else holds it, or by a collection's Add; else a new list, as
+                // PowerShell's += makes a new array and leaves the one other variables hold as it was)
+                if how == Change::InPlace || Rc::strong_count(held) == 1 {
+                    crate::value::unshared(held);
+                    held.borrow_mut().extend(more);
+                } else {
+                    let mut items = held.borrow().to_vec();
+                    items.extend(more);
+                    *root = Value::list(items);
+                }
+                return Ok(());
+            }
+            let current = std::mem::replace(root, Value::Null);
+            match (current, value) {
+                (Value::Str(a), b) => Value::Str(a + &b.to_text()),
+                (Value::Null, b) => b,
+                // (A failure leaves the value as it was)
+                (a, b) => match arithmetic(&a, &b, BinOp::Add) {
+                    Ok(sum) => sum,
+                    Err(e) => {
+                        *root = a;
+                        return Err(e);
+                    }
+                },
+            }
+        }
+        AssignOp::Sub => arithmetic(root, &value, BinOp::Sub)?,
+        AssignOp::Mul => arithmetic(root, &value, BinOp::Mul)?,
+        AssignOp::Div => arithmetic(root, &value, BinOp::Div)?,
+    };
+    *root = new;
+    Ok(())
 }
 
 /// Whether two environment variable names are one, in any case or exactly.
@@ -2526,11 +2666,11 @@ pub fn not_recognized(name: &str) -> String {
 impl Shell {
     /// Starts running a test file's blocks as its script runs (its frame, so `$PSScriptRoot` is its folder, and a
     /// scope of its own); gives what to hand `leave_file`.
-    pub(crate) fn enter_file(&mut self, path: &Path, lines: Option<LineMap>) -> bool {
+    pub(crate) fn enter_file(&mut self, path: &Path, lines: Option<LineMap>, powershell: bool) -> bool {
         self.scopes.push(HashMap::new());
         let scope = self.scopes.len() - 1;
         self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: Vec::new(), scope });
-        crate::value::set_powershell_text(is_powershell(path))
+        crate::value::set_powershell_text(powershell)
     }
 
     pub(crate) fn leave_file(&mut self, was: bool) {
@@ -2597,17 +2737,33 @@ fn source_line(map: Option<&[usize]>, line: usize) -> usize {
     }
 }
 
-/// A script read and parsed, and for a translated one the PowerShell line each of its lines came from.
-pub fn load_script(path: &Path) -> Result<(Block, Option<LineMap>), String> {
+/// A script read and parsed.
+#[derive(Debug)]
+pub struct Script {
+    pub block: Block,
+    /// For a translated one, the PowerShell line each of its lines came from
+    pub lines: Option<LineMap>,
+    /// Whether it runs with PowerShell's behaviors: a `.ps1`, or a script marked as translated from one
+    /// (`translate::POWERSHELL_MARK`)
+    pub powershell: bool,
+}
+
+/// A script read and parsed, a `.ps1` translated.
+pub fn load_script(path: &Path) -> Result<Script, String> {
+    load_script_as(path, is_powershell(path))
+}
+
+/// A script read as `load_script` reads it, translated from PowerShell when `is_ps1`, whatever its name.
+pub fn load_script_as(path: &Path, is_ps1: bool) -> Result<Script, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let is_ps1 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1") || e.eq_ignore_ascii_case("psm1"));
-    let (source, lines) = if is_ps1 {
+    let (source, lines, powershell) = if is_ps1 {
         let translated = crate::translate::powershell(&text).map_err(|refused| format!("can't run {} without PowerShell: {}", path.display(), refused))?;
-        (translated.text, Some(Rc::new(translated.lines)))
+        (translated.text, Some(Rc::new(translated.lines)), true)
     } else {
-        (text, None)
+        let marked = crate::translate::marks_powershell(&text);
+        (text, None, marked)
     };
-    crate::parser::parse(&source).map(|block| (block, lines)).map_err(|e| {
+    crate::parser::parse(&source).map(|block| Script { block, lines, powershell }).map_err(|e| {
         if is_ps1 {
             format!("{} translated to text Proxy Terminal can't read ({e}); this is a bug in the translator", path.display())
         } else {

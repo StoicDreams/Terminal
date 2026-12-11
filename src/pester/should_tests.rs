@@ -111,3 +111,25 @@ fn should_outside_a_run_stops_the_script_with_its_message() {
     let (out, err, _) = crate::testing::run(&dir, "./s.ps1");
     assert_eq!((out.as_str(), err.as_str()), ("caught: Expected 2, but got 1.\nafter\n", ""));
 }
+
+/// A hashtable is Should -Be (and -Contain) only to itself, as Pester compares them, and a hashtable expected is a
+/// collection of itself in the message.
+#[test]
+fn a_hashtable_is_the_same_only_as_itself() {
+    let tests = [
+        ("same", "$h = @{ a = 1 }; $h | Should -Be $h; @($h) | Should -Contain $h"),
+        ("be", "@{ a = 1 } | Should -Be @{ a = 1 }"),
+        ("scalar", "5 | Should -Be @{ a = 1 }"),
+        ("contain", "@(@{ a = 1 }) | Should -Contain @{ a = 1 }"),
+    ];
+    let found = outcomes("should-hashtables", &tests);
+    assert_eq!(
+        found,
+        [
+            "Passed | ".to_string(),
+            "Failed | Expected collections to be the same, but they were different.\nCollection lengths are both 1.\nCollections differ at index 0.\nExpected: @(System.Collections.Hashtable)\nBut was:  @(System.Collections.Hashtable)".into(),
+            "Failed | Expected collections to be the same, but they were different.\nCollection lengths are both 1.\nCollections differ at index 0.\nExpected: @(System.Collections.Hashtable)\nBut was:  5".into(),
+            "Failed | Expected System.Collections.Hashtable to be found in collection @(System.Collections.Hashtable), but it was not found.".into(),
+        ]
+    );
+}

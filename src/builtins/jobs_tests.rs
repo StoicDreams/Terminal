@@ -4,10 +4,10 @@ use crate::builtins::testkit::{fails, ok};
 #[test]
 fn values_cross_to_a_job_and_back_whole() {
     let mut map = Map::table();
-    map.insert("k", Value::List(vec![Value::Int(1), Value::Float(2.5), Value::Bool(true), Value::Null]));
+    map.insert("k", Value::list(vec![Value::Int(1), Value::Float(2.5), Value::Bool(true), Value::Null]));
     let values = vec![
         Value::Str("text".into()),
-        Value::Map(map),
+        Value::map(map),
         Value::Date(crate::clock::Date { ms: 1_772_719_629_250, offset: -60 }),
         Value::Span(90.5),
         Value::Version(vec![1, 2, 3]),

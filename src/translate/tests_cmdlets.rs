@@ -84,9 +84,9 @@ fn write_output() {
 #[test]
 fn write_warning_error_and_information() {
     translates(&[
-        ("Write-Warning 'careful'", "print -c yellow (\"WARNING: \" + \"careful\")\n"),
-        ("Write-Warning -Message \"at $x\"", "print -c yellow (\"WARNING: \" + \"at $x\")\n"),
-        ("Write-Warning", "print -c yellow (\"WARNING: \" + \"\")\n"),
+        ("Write-Warning 'careful'", "print --warning \"careful\"\n"),
+        ("Write-Warning -Message \"at $x\"", "print --warning \"at $x\"\n"),
+        ("Write-Warning", "print --warning \"\"\n"),
         ("Write-Error 'failed'", "error \"failed\"\n"),
         ("Write-Error -Message 'failed' -Category InvalidData -ErrorId E1", "error \"failed\"\n"),
         ("Write-Error 'quiet' -ErrorAction SilentlyContinue", "error \"quiet\" 2> /dev/null\n"),
@@ -420,8 +420,8 @@ fn where_object() {
         ("$x | Where-Object Name -eq 'a'", "$x | where { $it.name eqi \"a\" }\n"),
         ("$x | Where-Object Name -ceq 'a'", "$x | where { $it.name == \"a\" }\n"),
         ("$x | Where-Object Size -gt 3", "$x | where { $it.Size > 3 }\n"),
-        ("$x | Where-Object Name -like 'a*'", "$x | where { ($it.name | like \"a*\") }\n"),
-        ("$x | Where-Object Name -notlike 'a*'", "$x | where { !($it.name | like \"a*\") }\n"),
+        ("$x | Where-Object Name -like 'a*'", "$x | where { (like --of $it.name \"a*\") }\n"),
+        ("$x | Where-Object Name -notlike 'a*'", "$x | where { (like --not --of $it.name \"a*\") }\n"),
         ("$x | Where-Object Name -match '^a'", "$x | where { $it.name =~ \"(?i)^a\" }\n"),
         ("$x | Where-Object Name -in $names", "$x | where { $it.name ini $names }\n"),
         ("$x | Where-Object Name -contains 'a'", "$x | where { \"a\" ini $it.name }\n"),
@@ -490,7 +490,7 @@ fn sort_object() {
         ("$x | Sort-Object { $_.Name }", "$x | sort --by {\n    $it.name\n}\n"),
         ("$x | Sort-Object -Descending", "$x | sort -r\n"),
         ("$x | Sort-Object -Unique", "$x | sort -u -i\n"),
-        ("$x | Sort-Object -Unique -CaseSensitive", "$x | sort -u\n"),
+        ("$x | Sort-Object -Unique -CaseSensitive", "$x | sort --case-sensitive -u\n"),
         ("$x | Sort-Object -Top 3", "$x | sort | first 3\n"),
         ("$x | Sort-Object -Bottom 3", "$x | sort | last 3\n"),
         ("$x | Sort-Object -Culture en-US", "$x | sort\n"),
@@ -575,7 +575,7 @@ fn json() {
         ("ConvertFrom-Json -InputObject $text", "from-json $text\n"),
         ("$text | ConvertFrom-Json -AsHashtable -Depth 5 -NoEnumerate", "$text | from-json\n"),
         ("$x | ConvertTo-Json", "$x | to-json\n"),
-        ("$x | ConvertTo-Json -Depth 5 -Compress", "$x | to-json --compress\n"),
+        ("$x | ConvertTo-Json -Depth 5 -Compress", "$x | to-json --compress --depth 5\n"),
         ("ConvertTo-Json -InputObject $x -AsArray -EscapeHandling Default -EnumsAsStrings", "to-json $x\n"),
     ]);
 }
@@ -631,12 +631,17 @@ fn web_requests() {
         ("Invoke-RestMethod $url", "fetch --rest $url\n"),
         ("irm $url -ErrorAction SilentlyContinue", "fetch --rest $url 2> /dev/null\n"),
         ("iwr $url", "fetch --full $url\n"),
-        ("curl $url", "fetch --full $url\n"),
-        ("wget $url", "fetch --full $url\n"),
+        // (In PowerShell 7 curl and wget are the programs, as Windows PowerShell's aliases were removed: a curl
+        // command line's URL, method and headers were dropped as Invoke-WebRequest's unknown parameters)
+        ("curl $url", "curl $url\n"),
+        ("wget $url", "wget $url\n"),
+        ("curl --fail-with-body --request GET https://a.example/status --header \"Accept: */*\"", "curl --fail-with-body --request GET https://a.example/status --header \"Accept: */*\"\n"),
         ("Invoke-RestMethod @params", "fetch --rest --params $params\n"),
         ("Invoke-WebRequest @params", "fetch --full --params $params\n"),
     ]);
     refuses(&[
+        // (An argument no parameter takes is PowerShell's error: it was dropped, and the request sent without it)
+        ("Invoke-WebRequest https://a.example extra", "line 1: Invoke-WebRequest given an argument no parameter takes (extra) isn't translated"),
         ("Invoke-WebRequest -OutFile a.html", "line 1: invoke-webrequest without -Uri isn't translated"),
     ]);
 }
@@ -812,11 +817,11 @@ fn new_object() {
         ("New-Object System.Object", "from-json \"{}\"\n"),
         ("New-Object hashtable", "from-json \"{}\"\n"),
         ("New-Object hashtable -Property @{ a = 1 }", "echo ({a: 1})\n"),
-        ("New-Object System.Collections.Generic.List[string]", "list\n"),
-        ("New-Object System.Collections.ArrayList", "list\n"),
-        ("New-Object System.Collections.Queue", "list\n"),
-        ("New-Object System.Collections.Stack", "list\n"),
-        ("New-Object 'System.Collections.Generic.HashSet[string]'", "list\n"),
+        ("New-Object System.Collections.Generic.List[string]", "list --of 'System.Collections.Generic.List`1[System.String]'\n"),
+        ("New-Object System.Collections.ArrayList", "list --of \"System.Collections.ArrayList\"\n"),
+        ("New-Object System.Collections.Queue", "list --of \"System.Collections.Queue\"\n"),
+        ("New-Object System.Collections.Stack", "list --of \"System.Collections.Stack\"\n"),
+        ("New-Object 'System.Collections.Generic.HashSet[string]'", "list --of 'System.Collections.Generic.HashSet`1[System.String]'\n"),
         ("New-Object System.Text.StringBuilder", "echo \"\"\n"),
         ("New-Object System.Security.Cryptography.HMACSHA256", "echo ({Key: []})\n"),
         ("New-Object System.Text.UTF8Encoding($false)", "echo \"utf8\"\n"),
@@ -1042,7 +1047,7 @@ fn other_parameters_of_cmdlets() {
         ("New-NetFirewallRule -DisplayName 'App' -Enabled:$false", "netsh advfirewall firewall add rule \"name=App\" dir=in enable=no\n"),
         ("New-Object System.Collections.Specialized.OrderedDictionary", "from-json \"{}\"\n"),
         ("Install-Module -Name:$name", "pwsh -NoProfile -Command \"Install-Module -Name:'$(str $name | replace \"'\" \"''\" | replace \"‘\" \"‘‘\" | replace \"’\" \"’’\" | replace \"‚\" \"‚‚\" | replace \"‛\" \"‛‛\")'\"\n"),
-        ("[array]::Reverse($a.Items[0])", "let a.Items[0] = ($a.Items[0] | reverse | list)\n"),
+        ("[array]::Reverse($a.Items[0])", "var-set a \"Items\" 0 = ($a.Items[0] | reverse | list)\n"),
         ("Get-Content -Path:a.txt", "cat --lines a.txt\n"),
         ("Get-Item a.txt -ErrorAction", "stat a.txt\n"),
         ("Get-ChildItem -Recurse:1", "ls -R\n"),
@@ -1543,9 +1548,9 @@ fn portable_update_list_and_add_member() {
 #[test]
 fn portable_send_mail() {
     translates(&[
-        ("Send-MailMessage -To a@b.c -From d@e.f -Subject s -Body b -SmtpServer smtp.example.com", "print -c yellow \"WARNING: The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"; mail --from d@e.f --to a@b.c --subject s --body b --server smtp.example.com\n"),
-        ("Send-MailMessage -To a@b.c, x@y.z -Cc c@d.e -Bcc f@g.h -From d@e.f -Subject s -Body '<b>b</b>' -BodyAsHtml -Attachments a.txt -Priority High -Port 587 -UseSsl -Credential $cred", "print -c yellow \"WARNING: The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"; mail --from d@e.f --to ([\"a@b.c\", \"x@y.z\"]) --subject s --body \"<b>b</b>\" --cc c@d.e --bcc f@g.h --attach a.txt --priority High --port 587 --credential $cred --server $psemailserver --html --ssl\n"),
-        ("Send-MailMessage -To a@b.c -From d@e.f -Subject s", "print -c yellow \"WARNING: The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"; mail --from d@e.f --to a@b.c --subject s --server $psemailserver\n"),
+        ("Send-MailMessage -To a@b.c -From d@e.f -Subject s -Body b -SmtpServer smtp.example.com", "print --warning \"The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"; mail --from d@e.f --to a@b.c --subject s --body b --server smtp.example.com\n"),
+        ("Send-MailMessage -To a@b.c, x@y.z -Cc c@d.e -Bcc f@g.h -From d@e.f -Subject s -Body '<b>b</b>' -BodyAsHtml -Attachments a.txt -Priority High -Port 587 -UseSsl -Credential $cred", "print --warning \"The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"; mail --from d@e.f --to ([\"a@b.c\", \"x@y.z\"]) --subject s --body \"<b>b</b>\" --cc c@d.e --bcc f@g.h --attach a.txt --priority High --port 587 --credential $cred --server $psemailserver --html --ssl\n"),
+        ("Send-MailMessage -To a@b.c -From d@e.f -Subject s", "print --warning \"The command 'Send-MailMessage' is obsolete. This cmdlet does not guarantee secure connections to SMTP servers. While there is no immediate replacement available in PowerShell, we recommend you do not use Send-MailMessage at this time. See https://aka.ms/SendMailMessage for more information.\"; mail --from d@e.f --to a@b.c --subject s --server $psemailserver\n"),
     ]);
     refuses(&[
         ("Send-MailMessage -To a@b.c -From d@e.f -Subject s -DeliveryNotificationOption OnSuccess", "line 1: Send-MailMessage -DeliveryNotificationOption isn't translated"),

@@ -29,7 +29,7 @@ fn static_paths_and_files() {
         ("[System.IO.Path]::GetFullPath($p, $base)", "(full-path --from $base $p)\n"),
         ("[System.IO.Path]::IsPathRooted($p)", "(full-path --is-rooted $p)\n"),
         ("[System.IO.Path]::IsPathFullyQualified($p)", "(full-path --is-qualified $p)\n"),
-        ("[System.IO.Path]::ChangeExtension($p, '.md')", "(join-path (dirname $p) (basename --stem $p)) + (if \".md\" == null { \"\" } else if (\".md\" | starts-with \".\") { \".md\" } else { \".\" + \".md\" })\n"),
+        ("[System.IO.Path]::ChangeExtension($p, '.md')", "(join-path (dirname $p) (basename --stem $p)) + (if null == \".md\" { \"\" } else if (\".md\" | starts-with \".\") { \".md\" } else { \".\" + \".md\" })\n"),
         ("[System.IO.Path]::HasExtension($p)", "(basename --ext $p) != \"\"\n"),
         ("[System.IO.Path]::GetPathRoot($p)", "(full-path --root $p)\n"),
         ("[System.IO.Path]::GetInvalidFileNameChars()", "[\"<\", \">\", \":\", '\"', \"/\", \"\\\\\", \"|\", \"?\", \"*\"]\n"),
@@ -112,7 +112,7 @@ fn static_math_and_text() {
         ("[string]::Concat($a, $b)", "([$a, $b] | join \"\")\n"),
         ("[string]::new('=', 3)", "(\"=\" * 3)\n"),
         // (Ordered as .NET's culture orders text, and ignoring case when asked: both were ordered by codes, minding case)
-        ("[string]::Compare($a, $b)", "(if $a == $b { 0 } else if $a lti $b || ($a eqi $b && $a > $b) { -1 } else { 1 })\n"),
+        ("[string]::Compare($a, $b)", "(if $a == $b { 0 } else if $a < $b { -1 } else { 1 })\n"),
         ("[string]::Compare($a, $b, $true)", "(if $a eqi $b { 0 } else if $a lti $b { -1 } else { 1 })\n"),
         ("[System.Net.WebUtility]::HtmlEncode($t)", "(html-encode $t)\n"),
         ("[System.Web.HttpUtility]::HtmlEncode($t)", "(html-encode $t)\n"),
@@ -256,7 +256,7 @@ fn static_wildcard_pattern() {
 fn a_process_start_infos_environment_is_a_dictionary() {
     translates(&[(
         "$i = [System.Diagnostics.ProcessStartInfo]::new('tool')\n[void]$i.Environment.Remove('CI')\n$i.Environment['A'] = 'b'",
-        "let i = {FileName: \"tool\", Arguments: \"\", ArgumentList: [], WorkingDirectory: \"\", UseShellExecute: false, RedirectStandardOutput: false, RedirectStandardError: false, CreateNoWindow: false, Environment: ({} + $env)}\nlet i.Environment = {} + ($i.Environment | pick --exclude \"CI\" \"*\")\nlet i.Environment[\"A\"] = \"b\"\n",
+        "let i = {FileName: \"tool\", Arguments: \"\", ArgumentList: [], WorkingDirectory: \"\", UseShellExecute: false, RedirectStandardOutput: false, RedirectStandardError: false, CreateNoWindow: false, Environment: ({} + $env)}\nvar-set i \"Environment\" = ({} + ($i.Environment | pick --exclude \"CI\" \"*\"))\nlet i.Environment[\"A\"] = \"b\"\n",
     )]);
 }
 
@@ -287,24 +287,24 @@ fn static_processes_and_network() {
 #[test]
 fn static_collections_and_others() {
     translates(&[
-        ("[System.Collections.Generic.List[string]]::new()", "[]\n"),
-        ("[System.Collections.Generic.List[string]]::new($items)", "($items | list)\n"),
-        ("[System.Collections.Generic.List[int]]::new(10)", "[]\n"),
-        ("[System.Collections.Generic.Queue[string]]::new()", "[]\n"),
-        ("[System.Collections.Generic.Stack[string]]::new()", "[]\n"),
-        ("[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)", "[]\n"),
+        ("[System.Collections.Generic.List[string]]::new()", "(list --of 'System.Collections.Generic.List`1[System.String]')\n"),
+        ("[System.Collections.Generic.List[string]]::new($items)", "($items | list --of 'System.Collections.Generic.List`1[System.String]')\n"),
+        ("[System.Collections.Generic.List[int]]::new(10)", "(list --of 'System.Collections.Generic.List`1[System.Int32]')\n"),
+        ("[System.Collections.Generic.Queue[string]]::new()", "(list --of 'System.Collections.Generic.Queue`1[System.String]')\n"),
+        ("[System.Collections.Generic.Stack[string]]::new()", "(list --of 'System.Collections.Generic.Stack`1[System.String]')\n"),
+        ("[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)", "(list --of 'System.Collections.Generic.HashSet`1[System.String]')\n"),
         ("[System.Collections.Generic.Dictionary[string,int]]::new()", "{}\n"),
         ("[System.Collections.Hashtable]::new()", "{}\n"),
         ("[System.Text.StringBuilder]::new()", "\"\"\n"),
         ("[System.Text.StringBuilder]::new('start')", "(str \"start\")\n"),
         ("[System.Text.StringBuilder]::new(256)", "\"\"\n"),
-        ("[System.Collections.ArrayList]::new()", "[]\n"),
+        ("[System.Collections.ArrayList]::new()", "(list --of \"System.Collections.ArrayList\")\n"),
         ("[Array]::IndexOf($a, 1)", "(index-of 1 $a)\n"),
         ("[Array]::Empty()", "[]\n"),
-        ("[array]::Sort($a)", "let a = ($a | sort --keep-nulls | list)\n"),
-        ("[array]::Reverse($a)", "let a = ($a | reverse | list)\n"),
-        ("[Array]::Sort($a, [StringComparer]::Ordinal)", "let a = ($a | sort --keep-nulls --ordinal | list)\n"),
-        ("[array]::Sort($a.Items)", "let a.Items = ($a.Items | sort --keep-nulls | list)\n"),
+        ("[array]::Sort($a)", "var-set a = ($a | sort --keep-nulls | list)\n"),
+        ("[array]::Reverse($a)", "var-set a = ($a | reverse | list)\n"),
+        ("[Array]::Sort($a, [StringComparer]::Ordinal)", "var-set a = ($a | sort --keep-nulls --ordinal | list)\n"),
+        ("[array]::Sort($a.Items)", "var-set a \"Items\" = ($a.Items | sort --keep-nulls | list)\n"),
         ("[scriptblock]::Create('1 + 1')", "(ps-block \"1 + 1\")\n"),
         ("[scriptblock]::Create(\"$Command 2>&1\")", "{ run $command 2>&1 }\n"),
         ("[scriptblock]::Create(\"$Command\")", "{ run $command }\n"),
@@ -475,11 +475,11 @@ fn string_methods() {
         ("$s.Remove(2)", "($s | substr 0 2)\n"),
         ("$s.Remove(1, 2)", "($s | substr 0 1) + ($s | substr (1 + 2))\n"),
         ("$s.Insert(1, 'x')", "if (is-type $s \"string\") { ($s | substr 0 1) + (str \"x\") + ($s | substr 1) } else { var-set s = (($s | first 1 --keep-nulls | list) + [\"x\"] + ($s | skip 1 --keep-nulls | list)) }\n"),
-        ("$s.CompareTo('x')", "(if $s == \"x\" { 0 } else if $s lti \"x\" || ($s eqi \"x\" && $s > \"x\") { -1 } else { 1 })\n"),
+        ("$s.CompareTo('x')", "(if $s == \"x\" { 0 } else if $s < \"x\" { -1 } else { 1 })\n"),
         ("$s.ToCharArray()", "(chars $s)\n"),
         ("$s.Normalize()", "$s\n"),
-        ("$s.Clone()", "$s\n"),
-        ("$l.ToArray()", "$l\n"),
+        ("$s.Clone()", "(clone $s)\n"),
+        ("$l.ToArray()", "(clone --to-array $l)\n"),
         ("$i.GetIPProperties()", "$i\n"),
         ("(Get-Culture).TextInfo.ToTitleCase($s)", "(title-case $s)\n"),
         ("$l.ForEach({ $_ * 2 })", "($l | each { $it * 2 })\n"),
@@ -581,23 +581,23 @@ fn collections_kept_in_variables() {
     translates(&[
         ("$sb = [System.Text.StringBuilder]::new()\n$sb.Append('a').Append('b').Append('c') | Out-Null", "let sb = \"\"\nvar-set sb += ((str \"a\")); var-set sb += ((str \"b\")); var-set sb += ((str \"c\"))\n"),
         ("$sb = [System.Text.StringBuilder]::new()\n[void]$sb.AppendLine()\n[void]$sb.Insert(0, 'x')\n[void]$sb.Clear()\n$sb.ToString()", "let sb = \"\"\nvar-set sb += (\"\\n\")\nvar-set sb = (($sb | substr 0 0) + (str \"x\") + ($sb | substr 0))\nvar-set sb = (\"\")\n$sb\n"),
-        ("$set = [System.Collections.Generic.HashSet[string]]::new()\n[void]$set.Add('x')\n$set.Add('y')\n$set.Contains('x')\n[void]$set.Remove('x')\n$set.Remove('y')\n$set.ToArray()\n$set.Clear()", "let set = []\nvar-add-unique set \"x\" | ignore\n(var-add-unique set \"y\")\n\"x\" in $set\nvar-remove set \"x\" | ignore\n(var-remove set \"y\")\n$set\nvar-set set = ([])\n"),
-        ("$ci = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)\n[void]$ci.Add('x')\n$ci.Contains('X')\n[void]$ci.Remove('X')", "let ci = []\nvar-add-unique -i ci \"x\" | ignore\n\"X\" ini $ci\nvar-remove -i ci \"X\" | ignore\n"),
-        ("$s = [System.Collections.Generic.Stack[int]]::new()\n$s.Push(1)\n[void]$s.Pop()\n$s.Pop()\n$s.Peek()\n$s.Contains(1)\n$s.Clear()", "let s = []\nvar-set s += ([1])\nvar-pop s | ignore\n(var-pop s)\n$s[-1]\n1 in $s\nvar-set s = ([])\n"),
-        ("$q = [System.Collections.Generic.Queue[int]]::new()\n$q.Enqueue(1)\n[void]$q.Dequeue()\n$q.Dequeue()\n$q.Peek()\n$q.ToArray()", "let q = []\nvar-set q += ([1])\nvar-shift q | ignore\n(var-shift q)\n$q[0]\n$q\n"),
-        ("$l = [System.Collections.Generic.List[int]]::new()\n$l.Add(1)\n$l.AddRange(@(2, 3))\n$l.Insert(0, 9)\n$l.RemoveAt(0)\n$l.Remove(1)\n[void]$l.Remove(2)\n$l.IndexOf(3)\n$l.Contains(3)\n$l.Sort()\n$l.Reverse()\n$l.Clear()", "let l = []\nvar-set l += ([1])\nvar-set l += (([2, 3] | list))\nvar-set l = (($l | first 0 --keep-nulls | list) + [9] + ($l | skip 0 --keep-nulls | list))\nvar-set l = (($l | first 0 --keep-nulls | list) + ($l | skip (0 + 1) --keep-nulls | list))\n(var-remove l 1)\nvar-remove l 2 | ignore\n(index-of 3 $l)\n3 in $l\nvar-set l = (($l | sort --keep-nulls | list))\nvar-set l = (($l | reverse | list))\nvar-set l = ([])\n"),
-        ("$al = [System.Collections.ArrayList]::new()\n$al.Add('a')\n$x = $al.Add('b')\n$al.Remove('a')", "let al = []\n(var-set al += ([\"a\"]); $al.count - 1)\nlet x = (var-set al += ([\"b\"]); $al.count - 1)\nvar-remove al \"a\" | ignore\n"),
+        ("$set = [System.Collections.Generic.HashSet[string]]::new()\n[void]$set.Add('x')\n$set.Add('y')\n$set.Contains('x')\n[void]$set.Remove('x')\n$set.Remove('y')\n$set.ToArray()\n$set.Clear()", "let set = (list --of 'System.Collections.Generic.HashSet`1[System.String]')\nvar-add-unique set \"x\" | ignore\n(var-add-unique set \"y\")\n\"x\" in $set\nvar-remove set \"x\" | ignore\n(var-remove set \"y\")\n(clone --to-array $set)\nvar-set set = ([])\n"),
+        ("$ci = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)\n[void]$ci.Add('x')\n$ci.Contains('X')\n[void]$ci.Remove('X')", "let ci = (list --of 'System.Collections.Generic.HashSet`1[System.String]')\nvar-add-unique -i ci \"x\" | ignore\n\"X\" ini $ci\nvar-remove -i ci \"X\" | ignore\n"),
+        ("$s = [System.Collections.Generic.Stack[int]]::new()\n$s.Push(1)\n[void]$s.Pop()\n$s.Pop()\n$s.Peek()\n$s.Contains(1)\n$s.Clear()", "let s = (list --of 'System.Collections.Generic.Stack`1[System.Int32]')\nvar-set s += ([1])\nvar-pop s | ignore\n(var-pop s)\n$s[-1]\n1 in $s\nvar-set s = ([])\n"),
+        ("$q = [System.Collections.Generic.Queue[int]]::new()\n$q.Enqueue(1)\n[void]$q.Dequeue()\n$q.Dequeue()\n$q.Peek()\n$q.ToArray()", "let q = (list --of 'System.Collections.Generic.Queue`1[System.Int32]')\nvar-set q += ([1])\nvar-shift q | ignore\n(var-shift q)\n$q[0]\n(clone --to-array $q)\n"),
+        ("$l = [System.Collections.Generic.List[int]]::new()\n$l.Add(1)\n$l.AddRange(@(2, 3))\n$l.Insert(0, 9)\n$l.RemoveAt(0)\n$l.Remove(1)\n[void]$l.Remove(2)\n$l.IndexOf(3)\n$l.Contains(3)\n$l.Sort()\n$l.Reverse()\n$l.Clear()", "let l = (list --of 'System.Collections.Generic.List`1[System.Int32]')\nvar-set l += ([1])\nvar-set l += (([2, 3] | list))\nvar-set l = (($l | first 0 --keep-nulls | list) + [9] + ($l | skip 0 --keep-nulls | list))\nvar-set l = (($l | first 0 --keep-nulls | list) + ($l | skip (0 + 1) --keep-nulls | list))\n(var-remove l 1)\nvar-remove l 2 | ignore\n(index-of 3 $l)\n3 in $l\nvar-set l = (($l | sort --keep-nulls | list))\nvar-set l = (($l | reverse | list))\nvar-set l = ([])\n"),
+        ("$al = [System.Collections.ArrayList]::new()\n$al.Add('a')\n$x = $al.Add('b')\n$al.Remove('a')", "let al = (list --of \"System.Collections.ArrayList\")\n(var-set al += ([\"a\"]); $al.count - 1)\nlet x = (var-set al += ([\"b\"]); $al.count - 1)\nvar-remove al \"a\" | ignore\n"),
         ("$d = [System.Collections.Generic.Dictionary[string,int]]::new()\n$d.Add('a', 1)\n$d.ContainsKey('a')\n$d.ContainsValue(1)\n$d.Remove('a')\n$x = $d.Remove('a')\n$d.Clear()", "let d = {}\nlet d[\"a\"] = 1\n\"a\" ini $d\n1 in $d.values\n(\"a\" ini $d; var-set d = ({} + ($d | pick --exclude \"a\" \"*\")))\nlet x = (\"a\" ini $d; var-set d = ({} + ($d | pick --exclude \"a\" \"*\")))\nvar-set d = ({})\n"),
         ("$h = @{}\n$h.Add('a', 1)\n$h.Remove('a')\n$x = $h.Remove('a')", "let h = {}\nlet h[\"a\"] = 1\nvar-set h = ({} + ($h | pick --exclude \"a\" \"*\"))\nlet x = (var-set h = ({} + ($h | pick --exclude \"a\" \"*\")))\n"),
         ("$sha = [System.Security.Cryptography.SHA256]::Create()\n$sha.ComputeHash($bytes)\n$sha.Dispose()", "let sha = \"sha256\"\n(hash --bytes -a sha256 $bytes)\nnull\n"),
         ("$hmac = [System.Security.Cryptography.HMACSHA256]::new($key)\n$hmac.ComputeHash($bytes)", "let hmac = {Key: $key}\n(hash --bytes -a hmacsha256 --key $hmac.Key $bytes)\n"),
         ("$hmac = New-Object System.Security.Cryptography.HMACSHA256\n$hmac.Key = $key\n$hmac.ComputeHash($bytes)", "let hmac = echo ({Key: []})\nlet hmac.Key = $key\n(hash --bytes -a hmacsha256 --key $hmac.Key $bytes)\n"),
         ("$od = New-Object System.Collections.Specialized.OrderedDictionary\n$od['a'] = 1", "let od = from-json \"{}\"\nlet od[\"a\"] = 1\n"),
-        ("$x = New-Object System.Collections.Generic.List[string]\n$x.Add('a')", "let x = list\nvar-set x += ([\"a\"])\n"),
-        ("$x = [System.Collections.Generic.List[int]]@(1, 2)\n$x.Add(3)", "let x = ([1, 2] | list)\nvar-set x += ([3])\n"),
-        ("$x = [System.Collections.Generic.List[int]]::new()\n$x = 5\n$x.Add(3)", "let x = []\nlet x = 5\nvar-set x += ([3])\n"),
+        ("$x = New-Object System.Collections.Generic.List[string]\n$x.Add('a')", "let x = list --of 'System.Collections.Generic.List`1[System.String]'\nvar-set x += ([\"a\"])\n"),
+        ("$x = [System.Collections.Generic.List[int]]@(1, 2)\n$x.Add(3)", "let x = ([1, 2] | list --of 'System.Collections.Generic.List`1[System.Int32]')\nvar-set x += ([3])\n"),
+        ("$x = [System.Collections.Generic.List[int]]::new()\n$x = 5\n$x.Add(3)", "let x = (list --of 'System.Collections.Generic.List`1[System.Int32]')\nlet x = 5\nvar-set x += ([3])\n"),
         ("$m = @{}\n$m = 'other'\n$m.Remove('a')", "let m = {}\nlet m = \"other\"\nvar-set m = ({} + ($m | pick --exclude \"a\" \"*\"))\n"),
-        ("function F([System.Collections.Generic.List[int]]$items) { $items.Add(1) }", "fn F(items) {\n    let ps_ref_items = $items; let items = (ref-get $items)\n    try {\n        var-set items += ([1])\n    } finally { ref-set $ps_ref_items $items }\n}\n"),
+        ("function F([System.Collections.Generic.List[int]]$items) { $items.Add(1) }", "fn F(items) {\n    var-set items += ([1])\n}\n"),
         ("function F([ref]$r) { $r.Value = 1; $r.Value }", "fn F(r) {\n    ref-set $r (1)\n    (ref-get $r)\n}\n"),
     ]);
 }
@@ -605,14 +605,16 @@ fn collections_kept_in_variables() {
 #[test]
 fn functions_that_change_what_they_are_given() {
     translates(&[
-        ("function F($p) { foreach ($i in 1) { }; for ($i = 0; $i -lt 1; $i++) { }; while ($p.X) { break }; do { } until ($true); switch ($p.Y) { 1 { } }; try { } catch { } finally { }; $v = if ($x) { 1 }; @{ a = 1 }; @(1, 2); $a ? $b : $c; Write-Host -NoNewline $p; return $p }\nF $z", "fn F(p) {\n    for i in 1 { }\n    for i in (range --up 0 (1 - 1)) { }\n    while $p.X {\n        break\n    }\n    loop {\n        if true { break }\n    }\n    for ps_switch1 in ($p.Y | list) {\n        if $ps_switch1 == 1 { }\n    }\n    try { } catch { } finally { }\n    let v = (if $x {\n        1\n    })\n    {a: 1}\n    [1, 2]\n    (if $a { $b } else { $c })\n    print -n $p\n    return $p\n}\nF $z\n"),
-        ("function F($p) { for ($p.Add(1); $false; ) { } }\nF $z", "fn F(p) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        var-set p += ([1])\n        let ps_first1 = true\n        loop {\n            let ps_first1 = false\n            if !(false) { break }\n        }\n    } finally { ref-set $ps_ref_p $p }\n}\nF (ref-make \"z\")\n"),
-        ("function F($p) { try { $p.Add(1) } finally { } }\nF $z", "fn F(p) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        try {\n            var-set p += ([1])\n        } finally { }\n    } finally { ref-set $ps_ref_p $p }\n}\nF (ref-make \"z\")\n"),
-        ("function F($p) { $v = if ($x) { $p.Add(1) } }\nF $z", "fn F(p) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        let v = (if $x {\n            var-set p += ([1])\n        })\n    } finally { ref-set $ps_ref_p $p }\n}\nF (ref-make \"z\")\n"),
-        ("function F($p) { $p.Items.Remove(1) }\nF -p $z", "fn F(p) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        ($p.Items | substr 0 1)\n    } finally { ref-set $ps_ref_p $p }\n}\nF --p (ref-make \"z\")\n"),
-        ("function F($p) { begin { $p.Add(1) } }\nF $z", "fn F(p) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        var-set p += ([1])\n    } finally { ref-set $ps_ref_p $p }\n}\nF (ref-make \"z\")\n"),
-        ("function F($p, [switch]$s) { $p.Add(1) }\nF $z -s", "fn F(p, --s) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        var-set p += ([1])\n    } finally { ref-set $ps_ref_p $p }\n}\nF (ref-make \"z\") --s\n"),
-        ("function F($p) { $p.Add(1) }\nF $global:z", "fn F(p) {\n    let ps_ref_p = $p; let p = (ref-get $p)\n    try {\n        var-set p += ([1])\n    } finally { ref-set $ps_ref_p $p }\n}\nF $z\n"),
+        ("function F($p) { foreach ($i in 1) { }; for ($i = 0; $i -lt 1; $i++) { }; while ($p.X) { break }; do { } until ($true); switch ($p.Y) { 1 { } }; try { } catch { } finally { }; $v = if ($x) { 1 }; @{ a = 1 }; @(1, 2); $a ? $b : $c; Write-Host -NoNewline $p; return $p }\nF $z", "fn F(p) {\n    for i in 1 { }\n    for i in (range --up 0 (1 - 1)) { }\n    while $p.X {\n        break\n    }\n    loop {\n        if true { break }\n    }\n    for ps_switch1 in ($p.Y | list) {\n        if (str $ps_switch1) eqi (str 1) { }\n    }\n    try { } catch { } finally { }\n    let v = (if $x {\n        1\n    })\n    {a: 1}\n    [1, 2]\n    (if $a { $b } else { $c })\n    print -n $p\n    return $p\n}\nF $z\n"),
+        ("function F($p) { for ($p.Add(1); $false; ) { } }\nF $z", "fn F(p) {\n    var-set p += ([1])\n    let ps_first1 = true\n    loop {\n        let ps_first1 = false\n        if !(false) { break }\n    }\n}\nF $z\n"),
+        ("function F($p) { try { $p.Add(1) } finally { } }\nF $z", "fn F(p) {\n    try {\n        var-set p += ([1])\n    } finally { }\n}\nF $z\n"),
+        ("function F($p) { $v = if ($x) { $p.Add(1) } }\nF $z", "fn F(p) {\n    let v = (if $x {\n        var-set p += ([1])\n    })\n}\nF $z\n"),
+        ("function F($p) { $p.Items.Remove(1) }\nF -p $z", "fn F(p) {\n    ($p.Items | substr 0 1)\n}\nF --p $z\n"),
+        ("function F($p) { begin { $p.Add(1) } }\nF $z", "fn F(p) {\n    var-set p += ([1])\n}\nF $z\n"),
+        ("function F($p, [switch]$s) { $p.Add(1) }\nF $z -s", "fn F(p, --s) {\n    var-set p += ([1])\n}\nF $z --s\n"),
+        ("function F($p) { $p.Add(1) }\nF $global:z", "fn F(p) {\n    var-set p += ([1])\n}\nF $z\n"),
+        // (A StringBuilder is text in Proxy Terminal, not shared, so one a function appends to is passed by reference)
+        ("function F([System.Text.StringBuilder]$sb) { [void]$sb.Append('x') }\nF $b", "fn F(sb) {\n    let ps_ref_sb = $sb; let sb = (ref-get $sb)\n    try {\n        var-set sb += ((str \"x\"))\n    } finally { ref-set $ps_ref_sb $sb }\n}\nF (ref-make \"b\")\n"),
     ]);
     refuses(&[
         ("function F($p) { foreach ($i in $p.Add(1)) { } }\nF $z", "line 1: the .Add() method isn't translated"),
@@ -643,4 +645,18 @@ fn insert_is_texts_or_a_lists_as_the_value_is() {
         "$s = 'abc'\n$s.Insert(1, 'x')\n$s\nfunction F($v) { $v.Insert(0, 'z') }\nF 'text'\n$list = [System.Collections.Generic.List[string]]::new()\n$list.Add('a')\nfunction G($v) { $v.Insert(0, 'z'); $v.Count }\nG $list\n$list -join ','",
         "axbc\nabc\nztext\n2\nz,a\n",
     );
+}
+
+/// A collection in a property or an item is changed where it is (`var-set` with its keys), so a variable holding the
+/// same collection sees the change, as in PowerShell; and Clone and ToArray make copies.
+#[test]
+fn a_collection_held_in_a_property_or_item_is_changed_where_it_is() {
+    translates(&[
+        ("$c.L.Add(1)", "var-set c \"L\" += ([1])\n"),
+        ("$x.Items[0].Add(2)", "var-set x \"Items\" 0 += ([2])\n"),
+        ("$a.L.AddRange($b)", "var-set a \"L\" += (($b | list))\n"),
+        ("$o.Q.Insert(0, 1)", "if (is-type $o.Q \"string\") { ($o.Q | substr 0 0) + (str 1) + ($o.Q | substr 0) } else { var-set o \"Q\" = (($o.Q | first 0 --keep-nulls | list) + [1] + ($o.Q | skip 0 --keep-nulls | list)) }\n"),
+        ("$l = [System.Collections.Generic.List[int]]::new()\n$l2 = $l\n$l2.Clear()", "let l = (list --of 'System.Collections.Generic.List`1[System.Int32]')\nlet l2 = $l\nvar-set l2 = ([])\n"),
+        ("$h.Clone()", "(clone $h)\n"),
+    ]);
 }

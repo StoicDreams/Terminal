@@ -51,7 +51,7 @@ commands! {
     "pwd", "pwd", "The folder" => fs::pwd;
     "pushd", "pushd folder", "Keeps the folder and changes to another" => fs::pushd;
     "popd", "popd", "Goes back to the folder pushd kept" => fs::popd;
-    "ls", "ls [-a] [-l] [-R] [--depth n] [--dirs] [--files] [--hidden] [--filter pattern] [--name] [paths]", "Files and folders, as file values: -a with hidden ones (--hidden only those), -l in long form, -R in every folder below" => fs::ls;
+    "ls", "ls [-a] [-l] [-R] [-d] [--depth n] [--dirs] [--files] [--hidden] [--filter pattern] [--name] [paths]", "Files and folders, as file values: -a with hidden ones (--hidden only those), -l in long form, -R in every folder below, -d folders named themselves rather than what they hold" => fs::ls;
     "cat", "cat [--lines] [--bytes] [--head n] [--tail n] [files]", "A file's text, or its lines (or bytes)" => fs::cat;
     "save", "save [-a] [-n] [-p] [--bytes] file [values]", "Writes the values (or the input) to a file as text (or bytes): -a adds to it, -n with no line end" => fs::save;
     "cp", "cp [-r] [-f] [-n] from... to", "Copies files, and folders with -r; -n keeps one already there, failing" => fs::cp;
@@ -68,7 +68,7 @@ commands! {
     "realpath", "realpath paths", "Whole paths, from the folder; fails for one that doesn't exist" => fs::realpath;
     "tempdir", "tempdir [--new [prefix]]", "The folder for temporary files, or a new folder of its own in it" => fs::tempdir;
     "echo", "echo values", "Outputs the values" => text::echo;
-    "print", "print [-c color] [-b color] [-n] values", "Writes text to the terminal (not the output): -c its color, -b its background, -n no line end" => text::print;
+    "print", "print [-c color] [-b color] [-n] [--warning] values", "Writes text to the terminal (not the output): -c its color, -b its background, -n no line end, --warning as PowerShell's warning" => text::print;
     "eprint", "eprint [-c color] values", "Writes text to the errors" => text::eprint;
     "format", "format template values", "Fills {0}, {1,8}, {2:N2} in the template with the values, as .NET does" => text::format;
     "lines", "lines", "Text split into its lines" => text::lines;
@@ -87,15 +87,15 @@ commands! {
     "starts-with", "starts-with [-i] start [text]", "Whether text starts with it" => text::starts_with;
     "ends-with", "ends-with [-i] end [text]", "Whether text ends with it" => text::ends_with;
     "index-of", "index-of [--last] [--from n] value [text | list]", "Where in text the value is first (or last) found, or which item of a list it is; -1 when it isn't" => text::index_of;
-    "like", "like [-c] pattern [text]", "Whether text matches a pattern with * and ?, ignoring case (-c minds it)" => text::like;
+    "like", "like [-c] [--not] [--of value] pattern [text]", "Whether text matches a pattern with * and ?, ignoring case (-c minds it); --of a translated script's list gives its items that match (or don't, with --not)" => text::like;
     "regex-escape", "regex-escape [text]", "Text as a regular expression that matches it exactly" => text::regex_escape;
     "from-json", "from-json [text]", "Values read from JSON" => text::from_json;
-    "to-json", "to-json [--compress] [value]", "A value as JSON" => text::to_json;
+    "to-json", "to-json [--compress] [--depth n] [value]", "A value as JSON; lists and maps more than --depth levels in (2 in a translated script, as ConvertTo-Json) as their text, with a warning" => text::to_json;
     "where", "where {block}", "The input items for which the block, with the item as $it, is true" => list::where_;
     "each", "each [--begin {block}] [--end {block}] {block}", "Runs the block for each input item, as $it, giving what it outputs (with blocks before and after)" => list::each;
     "entries", "entries [map]", "A map's entries: Key (or Name) and Value" => list::entries;
     "pick", "pick [--exclude names] [--index n] fields", "Each input item as a map of the fields named (or computed: {Name: n, Expression: {block}})" => list::pick;
-    "sort", "sort [--by fields] [-r] [-u] [-i] [--ordinal] [--keep-nulls]", "The input sorted, text ignoring case (by fields, blocks or {Expression, Descending} maps; -r last first; -u once each, -i counting text that differs only in case as the same)" => list::sort;
+    "sort", "sort [--by fields] [-r] [-u] [-i] [--case-sensitive] [--ordinal] [--keep-nulls]", "The input sorted, text ignoring case (in a translated PowerShell script, in the culture's order, small letters first with --case-sensitive; by fields, blocks or {Expression, Descending} maps; -r last first; -u once each, -i counting text that differs only in case as the same)" => list::sort;
     "unique", "unique [--adjacent [-i] [--as-string] [--on-type]]", "The input with each value once, in its order (--adjacent: only those the same as the one before left out, as Get-Unique does)" => list::unique;
     "first", "first [n] [--keep-nulls]", "The input's first item, or first n" => list::first;
     "last", "last [n] [--keep-nulls]", "The input's last item, or last n" => list::last;
@@ -108,7 +108,7 @@ commands! {
     "get", "get field", "A field of each input item" => list::get;
     "range", "range [--up | --down] from to", "The whole numbers from one to another (with --up or --down, none when they go the other way)" => list::range;
     "measure", "measure [--by field] [--sum] [--average] [--maximum] [--minimum]", "The input's count, and its numbers' (or fields') sum, average, minimum and maximum (only those named, when any are), as a map" => list::measure;
-    "list", "list [values]", "The input (or the values) as one list, even when there is one or none" => list::list;
+    "list", "list [--of type] [values]", "The input (or the values) as one list, even when there is one or none; --of the .NET collection it stands for" => list::list;
     "int", "int [--of type] [value]", "A value as a whole number (one a .NET type such as byte holds, with --of)" => list::int;
     "float", "float [value]", "A value as a number" => list::float;
     "str", "str [value]", "A value as text" => list::str_;
@@ -119,7 +119,7 @@ commands! {
     "env", "env", "The environment, a NAME=value line each" => sys::env;
     "which", "which [--info] [--program] names", "Where each program is (or that it's a built-in command or function); fails for one not found. --info gives objects as Get-Command does, --program looks only for programs" => sys::which;
     "run", "run command|{block} [args]", "Runs a block, script or command named by a value" => sys::run;
-    "source", "source file [args]", "Runs a script in this scope, so its variables and functions stay" => sys::source;
+    "source", "source file|{block} [args]", "Runs a script or block in this scope, so its variables and functions stay" => sys::source;
     "set", "set [-e | +e | stop-on-error | +stop-on-error]", "Stop at any failing command (-e), at failing built-in commands (stop-on-error), or neither; with none, the variables" => sys::set;
     "sleep", "sleep seconds", "Waits" => sys::sleep;
     "date", "date [-u] [--format text] [--parse text] [--unix]", "The time now (or a date read from text) as a date, local (UTC with -u); --format writes it, as .NET's yyyy-MM-dd or strftime's %Y-%m-%d" => data::date;
@@ -156,7 +156,7 @@ commands! {
     "fetch", "fetch [-o file] [-X method] [-H header ...] [-d body] [--json] [--rest] [--full] [--skip-http-error-check] [--max-redirects n] url", "A web request (through curl): the response's text, JSON read with --json (or when it is JSON, --rest), or saved with -o" => machine::fetch;
     "read-line", "read-line [--secret] [prompt]", "A line typed in (not shown with --secret)" => machine::read_line;
     "tempfile", "tempfile [--ext .txt]", "Makes an empty file of its own in the temporary folder and gives its path" => machine::tempfile;
-    "var-set", "var-set name =|+= value", "Sets a variable where it is (or adds to it), changing a list in place, as a .NET collection's Add does" => data::var_set;
+    "var-set", "var-set name [keys...] =|+= value", "Sets a variable where it is, or its part the keys name (or adds to it), changing a list or map in place, as a .NET collection's Add does" => data::var_set;
     "var-shift", "var-shift name", "Takes the first item of the list in a variable, and outputs it" => data::var_shift;
     "var-pop", "var-pop name", "Takes the last item of the list in a variable, and outputs it" => data::var_pop;
     "var-add-unique", "var-add-unique [-i] name value", "Adds a value to the list in a variable unless it's there, outputting whether it was added" => data::var_add_unique;
@@ -168,6 +168,7 @@ commands! {
     "is-type", "is-type value type", "Whether a value is of a PowerShell type: string, int, double, bool, array, hashtable, datetime ..." => data::is_type;
     "type-name", "type-name [--full] value", "The .NET type a PowerShell value would be: String, Int32, Object[], Hashtable ..." => data::type_name;
     "bits", "bits and|or|xor|shl|shr|not a [b]", "Whole numbers' bits" => data::bits;
+    "clone", "clone [--to-array] [value]", "A list's or map's copy: a new one holding the same items, as .NET's Clone gives (--to-array: an array of them, as a collection's ToArray gives)" => data::clone;
     "ref-make", "ref-make name", "A reference to a variable, by its name" => data::ref_make;
     "ref-get", "ref-get ref", "The value of the variable a reference names" => data::ref_get;
     "ref-set", "ref-set ref value", "Sets the variable a reference names" => data::ref_set;
@@ -179,6 +180,7 @@ commands! {
     "from-csv", "from-csv [-d delimiter] [--header names] [--path file] [text]", "CSV read as records, by its header's names" => records::from_csv;
     "to-csv", "to-csv [-d delimiter] [--no-header] [--path file] [-a]", "Records as CSV, or written to a file" => records::to_csv;
     "object", "object [map]", "A map made an object (a record), as [pscustomobject] makes one" => records::object;
+    "ordered", "ordered [map]", "A map made an ordered dictionary, as PowerShell's [ordered]@{} makes one" => records::ordered;
     "map-of", "map-of key value ...", "A map of keys made as the script runs" => records::map_of;
     "with-stop", "with-stop {block}", "Runs a block stopping at its first failing command, as -ErrorAction Stop does" => sys::with_stop;
     "error", "error message", "Fails with the message, as Write-Error does (stopping the script under set stop-on-error)" => sys::error;
@@ -297,7 +299,7 @@ impl Args {
             Some(before) if many.contains(&key) => {
                 let mut all = before.into_items();
                 all.extend(value.into_items());
-                flags.insert(key, Value::List(all));
+                flags.insert(key, Value::list(all));
             }
             _ => {
                 flags.insert(key, value);

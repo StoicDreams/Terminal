@@ -1011,6 +1011,47 @@ fn scopes_of_blocks_run_with_the_call_operator() {
     );
 }
 
+/// Text sorts and compares in .NET's culture order (ICU's root collation), as pwsh puts it: space, then punctuation
+/// (`_` before `-`), digits, then letters, accents second and small letters before capitals last. It was ordered by
+/// its characters' codes, so `android-activity` came before `android_system_properties` and Notices.ps1's list wasn't
+/// pwsh's.
+#[test]
+fn text_sorts_and_compares_in_the_cultures_order() {
+    ran_as_pwsh(
+        "$c = 32..126 | ForEach-Object { \"x$([char]$_)y\" }\n($c | Sort-Object -CaseSensitive | ForEach-Object { $_[1] }) -join ''\n\
+         @('ab','Ab','aB','AB','a b','\u{e4}','ae','af','\u{e9}','e','f','z','Z','10','9','a10','a9') | Sort-Object -CaseSensitive | Join-String -Separator ','\n\
+         @('ab','Ab','aB','AB') | Sort-Object | Join-String -Separator ','\n\
+         @('core-foundation','core_detect','android-activity','android_system_properties') | Sort-Object { $_ }, { 1 } -Culture '' | Join-String -Separator ','\n\
+         'a_b' -lt 'a-b'\n'a-b' -lt 'a1'\n'a1' -lt 'ab'\n'Ab' -clt 'ab'\n'ab' -clt 'Ab'\n'e' -lt '\u{e9}'\n'b'.CompareTo('a_b')\n$x = 'Ab'\n$x -clt $x.ToLower()\n$x.ToLower() -clt $x\n('b', 'B', 'a' | Sort-Object -Unique) -join ','\n('X', 'x', 'X' | Sort-Object -Unique) -join ','",
+        " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ\n\
+         10,9,\u{e4},a b,a10,a9,ab,aB,Ab,AB,ae,af,e,\u{e9},f,z,Z\n\
+         ab,Ab,aB,AB\n\
+         android_system_properties,android-activity,core_detect,core-foundation\n\
+         True\nTrue\nTrue\nFalse\nTrue\nTrue\n1\nFalse\nTrue\na,B\nX\n",
+    );
+}
+
+/// A script block dot-sourced runs in the script's own scope, its variables kept: `source` read the block as a file's
+/// path ("No such file or directory"), so `. ([scriptblock]::Create($text))` set nothing.
+#[test]
+fn a_dot_sourced_script_block_runs_in_the_scripts_scope() {
+    ran_as_pwsh(
+        "$t = \"`$x = 5\"\n. ([scriptblock]::Create($t))\n\"x=$x\"\n$b = [scriptblock]::Create(\"`$y = 7\")\n. $b\n\"y=$y\"\n. { $z = 1 }\n\"z=$z\"",
+        "x=5\ny=7\nz=1\n",
+    );
+}
+
+/// Test-Path reads PowerShell's env:, variable: and function: drives: they were taken for files, so `Test-Path
+/// env:HOME` was False, and GitHub's step wrapper (`Test-Path -LiteralPath variable:\LASTEXITCODE`) never took a
+/// failing program's exit code.
+#[test]
+fn test_path_reads_the_environment_variable_and_function_drives() {
+    ran_as_pwsh(
+        "$env:TP_SET = '1'\nTest-Path env:TP_SET\nTest-Path Env:\\TP_SET\nTest-Path env:TP_NOT_SET\n$q = $null\nTest-Path variable:q\nTest-Path Variable:\\q\nTest-Path variable:nope_x\nfunction F1 { }\nTest-Path function:F1\nTest-Path function:\\nope_f\nTest-Path env:\n$LASTEXITCODE = 1\nTest-Path -LiteralPath variable:\\LASTEXITCODE",
+        "True\nTrue\nFalse\nTrue\nTrue\nFalse\nTrue\nFalse\nTrue\nTrue\n",
+    );
+}
+
 #[test]
 fn text_compared_minding_case_orders_as_dotnet_does() {
     ran_as_pwsh(
@@ -1618,5 +1659,176 @@ fn measure_object_gives_only_the_statistics_asked_for() {
     ran_as_pwsh(
         "$null -eq (1..4 | Measure-Object).Sum\n(1..4 | Measure-Object -Sum).Sum\n$null -eq (1..4 | Measure-Object -Sum).Average\n(@() | Measure-Object -Sum).Sum\n$null -eq (@() | Measure-Object -Average).Average\n(1..4 | Measure-Object -AllStats).Average",
         "True\n10\nTrue\n0\nTrue\n2.5\n",
+    );
+}
+
+/// A hashtable, list, array or object assigned to another variable, or read from a map or list, is the same one: a change through either is seen through both.
+#[test]
+fn hashtables_lists_and_objects_are_shared_by_every_variable_holding_them() {
+    ran_as_pwsh(
+        "$crates = [ordered]@{}\n$crates['a'] = @{ L = [System.Collections.Generic.List[string]]::new(); T = [ordered]@{} }\n$c = $crates['a']; $c.L.Add('x'); $c.T['k'] = $true\n\"$($crates['a'].L -join ',') / $($crates['a'].T.Keys -join ',')\"\n$o = [ordered]@{}; $o['c'] = @{ N = 1 }; $e = $o['c']; $e.N = 2; $o['c'].N\n$a = @(1, 2); $b = $a; $b[0] = 5; $a[0]\n$l = [System.Collections.Generic.List[int]]::new(); $l2 = $l; $l2.Add(1); $l.Count\n$p = [pscustomobject]@{ N = 1 }; $p2 = $p; $p2.N = 2; $p.N\n$n = @{ a = @{ b = @{ c = 1 } } }; $inner = $n.a.b; $inner.c = 5; $n.a.b.c\n$j = '{\"a\":{\"b\":1}}' | ConvertFrom-Json; $ja = $j.a; $ja.b = 2; $j.a.b",
+        "x / k\n2\n5\n1\n2\n5\n2\n",
+    );
+}
+
+/// A foreach variable, `$_`, a list's item and a function's parameter are the very object given, while giving a parameter a new value leaves the caller's as it was.
+#[test]
+fn foreach_pipeline_items_and_parameters_share_what_they_are_given() {
+    ran_as_pwsh(
+        "$items = @(@{ Done = $false }, @{ Done = $false })\nforeach ($i in $items) { $i.Done = $true }\n$items[0].Done\n$items | ForEach-Object { $_.Done = 'p' }\n$items[1].Done\nfunction Set-It($h) { $h.X = 9 }\n$m = @{}; Set-It $m; $m.X\nfunction Reset-It($h) { $h = @{ New = 1 } }\n$r = @{ Old = 1 }; Reset-It $r; $r.Keys -join ','\n$list = [System.Collections.Generic.List[object]]::new(); $list.Add(@{ V = 1 }); $list[0].V = 5; $held = $list[0]; $held.V = 6; $list[0].V",
+        "True\np\n9\nOld\n6\n",
+    );
+}
+
+/// Where-Object, Sort-Object and Select-Object give the objects they were given, not copies.
+#[test]
+fn where_sort_and_select_give_the_same_objects() {
+    ran_as_pwsh(
+        "$s = @{ x = 1 }, @{ x = 2 }\n$w = $s | Where-Object { $_.x -eq 2 }; $w.x = 7; $s[1].x\n$t = $s | Sort-Object { $_.x }; $t[0].x = 'sorted'; $s[0].x\n$u = $s | Select-Object -First 1; $u.x = 'first'; $s[0].x",
+        "7\nsorted\nfirst\n",
+    );
+}
+
+/// `+=` and `+` make a new array (holding the same objects), `@()` a new array, and Clone() and ToArray() a copy, leaving the one they came from as it was.
+#[test]
+fn plus_clone_and_to_array_make_new_collections() {
+    ran_as_pwsh(
+        "$a = @(1, 2); $b = $a; $b += 3; \"$($a.Count) $($b.Count)\"\n$l = [System.Collections.Generic.List[int]]::new(); $l.Add(1); $l2 = $l; $l2 += 5; \"$($l.Count) $($l2.Count)\"\n$q = @(@{ x = 1 }); $r = $q + @(); $r[0].x = 4; $q[0].x\n$c = @(1, 2); $d = @($c); $d[0] = 9; $c[0]\n$h = @{ In = @{ V = 1 } }; $k = $h.Clone(); $k.In.V = 2; $k.Z = 1; \"$($h.In.V) $($h.ContainsKey('Z'))\"\n$lt = [System.Collections.Generic.List[int]]::new(); $lt.Add(1); $arr = $lt.ToArray(); $arr[0] = 7; $lt[0]",
+        "2 3\n1 2\n4\n1\n2 False\n1\n",
+    );
+}
+
+/// A collection's own methods (Clear, RemoveAt, Insert, Sort, Remove, Push, Enqueue, Dequeue, a HashSet's Add, [array]::Sort) change it where it is, for every variable holding it.
+#[test]
+fn collection_methods_change_the_collection_every_variable_holds() {
+    ran_as_pwsh(
+        "$l = [System.Collections.Generic.List[int]]::new(); $l2 = $l\n$l2.Clear(); $l.Add(1); $l.Add(2); $l2.RemoveAt(0); $l2.Insert(0, 7); $l2.Sort(); $l -join ','\n$d = @{ a = 1; b = 2 }; $d2 = $d; $d2.Remove('a'); $d.Count\n$d2.Clear(); $d.Count\n$st = [System.Collections.Generic.Stack[int]]::new(); $st2 = $st; $st2.Push(1); $st.Count\n$qu = [System.Collections.Generic.Queue[int]]::new(); $qu2 = $qu; $qu2.Enqueue(1); $qu2.Enqueue(2); [void]$qu.Dequeue(); $qu2.Count\n$hs = [System.Collections.Generic.HashSet[string]]::new(); $hs2 = $hs; [void]$hs2.Add('a'); $hs.Count\n$arr = 3, 1, 2; $arr2 = $arr; [array]::Sort($arr2); $arr -join ','\n$o = @{ Items = [System.Collections.Generic.List[string]]::new() }; $alias = $o.Items; $o.Items.Add('y'); $alias.Add('z'); $alias -join ','",
+        "2,7\n1\n0\n1\n1\n1\n1,2,3\ny,z\n",
+    );
+}
+
+/// A hashtable holding itself, as a shared one can, is read through and compared without going round it forever.
+#[test]
+fn a_hashtable_holding_itself_can_be_read_and_compared() {
+    ran_as_pwsh(
+        "$self = @{}; $self.Me = $self; $self.V = 1\n$self.Me.Me.V\n$self -eq $self",
+        "1\nTrue\n",
+    );
+}
+
+/// A variable (or its part) holding $null cast to an array is $null, as PowerShell casts it; a value is an array of it.
+#[test]
+fn an_array_cast_of_null_is_null() {
+    ran_as_pwsh(
+        "$n = $null; $c = [array]$n; $null -eq $c\n$s = 5; $t = [array]$s; $t.Count\n$h = @{ L = $null }; $null -eq [string[]]$h.L\n$e = @(); ([array]$e).Count",
+        "True\n1\nTrue\n0\n",
+    );
+}
+
+/// A hashtable in text is its type's name (an ordered one its own type), an object `@{name=value}` (a list or hashtable in it by its type, an object as nothing), a list its items; Write-Host writes a hashtable's entries; and each is its own type to GetType and -is.
+#[test]
+fn hashtables_and_objects_are_written_in_text_as_their_types() {
+    ran_as_pwsh(
+        "$h = @{ a = 1 }; \"h: $h\"\n$o = [ordered]@{ a = 1 }; \"o: $o\"\n$p = [pscustomobject]@{ a = 1; b = @{ c = 2 }; d = @(1, 2); e = [pscustomobject]@{ f = 1 } }; \"p: $p\"\n$arr = @(1, @{ x = 1 }, [pscustomobject]@{ y = 2 }, @(3, 4)); \"arr: $arr\"\n[string]$h\nWrite-Host ([ordered]@{ a = 1; b = @(1, 2) })\nWrite-Host @(1, [ordered]@{ a = 1 }, @(2, 3), [pscustomobject]@{ x = 1 })\n$h.GetType().Name; $o.GetType().Name; $p.GetType().Name\n$o -is [hashtable]; $o -is [System.Collections.Specialized.OrderedDictionary]; $p -is [hashtable]; $p -is [pscustomobject]; $h -is [System.Collections.IDictionary]",
+        "h: System.Collections.Hashtable\no: System.Collections.Specialized.OrderedDictionary\np: @{a=1; b=System.Collections.Hashtable; d=System.Object[]; e=}\narr: 1 System.Collections.Hashtable  System.Object[]\nSystem.Collections.Hashtable\n[a, 1] [b, System.Object[]]\n1 [a, 1] 2 3 @{x=1}\nHashtable\nOrderedDictionary\nPSCustomObject\nFalse\nTrue\nFalse\nTrue\nTrue\n",
+    );
+}
+
+/// ConvertTo-Json goes 2 levels in unless given -Depth: a list or map deeper is written as its text, with PowerShell's warning.
+#[test]
+fn convertto_json_writes_what_is_past_its_depth_as_text_with_a_warning() {
+    ran_as_pwsh(
+        "[ordered]@{a=[ordered]@{b=[ordered]@{c=@(1,2); d=[ordered]@{e=1}; f='x'; g=[pscustomobject]@{h=1}}}} | ConvertTo-Json -Compress\n@(1,@(2,@(3,@(4,5)))) | ConvertTo-Json -Compress\n,@(1,@(2,@(3,@(4,5)))) | ConvertTo-Json -Compress\n[ordered]@{a=1} | ConvertTo-Json -Compress -Depth 0\n[ordered]@{a=@(1,2)} | ConvertTo-Json -Compress -Depth 0\n[ordered]@{a=[ordered]@{b=1}} | ConvertTo-Json -Depth 1\n[pscustomobject]@{a=[pscustomobject]@{b=[pscustomobject]@{c=[pscustomobject]@{d=1}}}} | ConvertTo-Json -Compress\n$x = [ordered]@{a=[ordered]@{b=[ordered]@{c=[ordered]@{d=1}}}}; ConvertTo-Json $x -Compress -Depth 3\n'done'",
+        "WARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 2.\n{\"a\":{\"b\":{\"c\":\"1 2\",\"d\":\"System.Collections.Specialized.OrderedDictionary\",\"f\":\"x\",\"g\":\"@{h=1}\"}}}\nWARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 2.\n[1,[2,[3,\"4 5\"]]]\nWARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 2.\n[1,[2,[3,\"4 5\"]]]\n{\"a\":1}\nWARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 0.\n{\"a\":\"1 2\"}\n{\n  \"a\": {\n    \"b\": 1\n  }\n}\nWARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 2.\n{\"a\":{\"b\":{\"c\":\"@{d=1}\"}}}\n{\"a\":{\"b\":{\"c\":{\"d\":1}}}}\ndone\n",
+    );
+}
+
+/// A hashtable or object is equal only to itself for -eq, -ne, -contains, -in and a list's Contains, IndexOf and Remove, as .NET's reference types are.
+#[test]
+fn a_hashtable_or_object_equals_only_itself() {
+    ran_as_pwsh(
+        "$h = @{a=1}; $g = @{a=1}\n$h -eq $g\n$h -eq $h\n$h -ne $g\n@($h) -contains $g\n@($h) -contains $h\n$g -in @($h)\n$p = [pscustomobject]@{a=1}; $q = [pscustomobject]@{a=1}; $p -eq $q\n$a = @(1,2); ($a -eq 1).Count\nswitch ($h) { $g { 'g' } $h { 'h' } }\n@($h, $g, $h) | Select-Object -Unique | Measure-Object | ForEach-Object Count\n$l = [System.Collections.Generic.List[object]]::new(); $l.Add($h); $l.Contains($g); $l.IndexOf($h); $l.Remove($g); $l.Count",
+        "False\nTrue\nTrue\nFalse\nTrue\nFalse\nFalse\n1\ng\nh\n1\nFalse\n0\nFalse\n1\n",
+    );
+}
+
+/// A comparison, -like or -match with a list on its left gives the list's items for which it holds.
+#[test]
+fn comparisons_with_a_list_on_the_left_give_its_items_that_match() {
+    ran_as_pwsh(
+        "$a = @(1,2,1,3)\n($a -eq 1) -join \",\"\n($a -ne 1) -join \",\"\n($a -gt 1) -join \",\"\n(@(\"ab\",\"cd\") -like \"a*\") -join \",\"\n(@(\"ab\",\"cd\") -match \"c\") -join \",\"\nif (@(1,2) -eq 3) { \"t\" } else { \"f\" }\n$null -eq @()\n(@() -eq $null).Count\n(@(\"ab\",\"cd\") -like \"a*\") -join \",\"\n(@(\"ab\",\"cd\") -notlike \"a*\") -join \",\"\n(@(\"ab\",\"cd\") -replace \"a\",\"x\") -join \",\"\n(@(\"a-b\",\"c\") -split \"-\") -join \",\"\n(@(\"ab\",\"AB\") -clike \"a*\") -join \",\"",
+        "1,1\n2,3\n2,3\nab\ncd\nf\nFalse\n0\nab\ncd\nxb,cd\na,b,c\nab\n",
+    );
+}
+
+/// A switch compares a value with its cases as text, so `switch (1) { '01' }` doesn't match and any two hashtables do.
+#[test]
+fn switch_compares_a_value_with_its_cases_as_text() {
+    ran_as_pwsh(
+        "switch (1) { '01' { 'c' } default { 'none' } }\nswitch (@{a=1}) { @{b=2} { 'x' } default { 'none' } }\n$h=@{a=1}; switch ($h) { 'System.Collections.Hashtable' { 'y' } default { 'none' } }\nswitch (1.0) { '1' { 'z' } default { 'none' } }",
+        "none\nx\ny\nz\n",
+    );
+}
+
+/// [array] of a variable holding an array is that same array; of a .NET list, a new one; of $null, $null.
+#[test]
+fn an_array_cast_of_an_array_is_the_same_array() {
+    ran_as_pwsh(
+        "$a = @(1,2); $c = [array]$a; $c[1] = 8; $a[1]\n$l = [System.Collections.Generic.List[int]]::new(); $l.Add(1); $m = [array]$l; $m[0] = 5; $l[0]\n$o = [object[]]$a; $o[0] = 7; $a[0]\n$n = $null; $null -eq [array]$n\n([array]5).Count",
+        "8\n1\n7\nTrue\n1\n",
+    );
+}
+
+/// An object after a hashtable's table shows as a list between its rows, and a hashtable in a cell as its entries, an object as its fields.
+#[test]
+fn an_object_of_another_type_than_a_hashtables_table_shows_as_a_list() {
+    ran_as_pwsh(
+        "@{ a = 1 }\n[pscustomobject]@{ N = 1; M = 2 }\n@{ b = 2 }\n'between'\n[pscustomobject]@{ X = 1 }\n[ordered]@{ a = [ordered]@{ b = 1; c = 2 }; d = [pscustomobject]@{ e = 1 }; f = @(1, 2) }",
+        "\nName                           Value\n----                           -----\na                              1\n\nN : 1\nM : 2\n\nb                              2\nbetween\n\nX : 1\n\na                              {[b, 1], [c, 2]}\nd                              @{e=1}\nf                              {1, 2}\n\n",
+    );
+}
+
+/// A hashtable, list or object holding itself is written, compared, measured and shown without going round it forever.
+#[test]
+fn values_holding_themselves_are_read_once() {
+    ran_as_pwsh(
+        "$h = [ordered]@{ V = 1 }; $h.Me = $h\n$l = [System.Collections.Generic.List[object]]::new(); $l.Add(1); $l.Add($l)\n$o = [pscustomobject]@{ N = 1; Self = $null }; $o.Self = $o\n\"h: $h\"\n\"o: $o\"\nWrite-Host $h\n$h | ConvertTo-Json -Compress\n$o | ConvertTo-Json -Compress -Depth 3\n$h -eq $h\n$l -contains $l\n$l -eq 1\n($l | Measure-Object).Count\n$o\n'done'",
+        "h: System.Collections.Specialized.OrderedDictionary\no: @{N=1; Self=}\n[V, 1] [Me, System.Collections.Specialized.OrderedDictionary]\nWARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 2.\n{\"V\":1,\"Me\":{\"V\":1,\"Me\":{\"V\":1,\"Me\":\"System.Collections.Specialized.OrderedDictionary\"}}}\nWARNING: Resulting JSON is truncated as serialization has exceeded the set depth of 3.\n{\"N\":1,\"Self\":{\"N\":1,\"Self\":{\"N\":1,\"Self\":{\"N\":1,\"Self\":\"@{N=1; Self=}\"}}}}\nTrue\nTrue\n1\n2\n\nN Self\n- ----\n1 @{N=1; Self=}\ndone\n\n",
+    );
+}
+
+/// CliXml writes a hashtable or list met again (held twice, or holding itself) as a <Ref> to it, as PowerShell's serializer does.
+#[test]
+fn clixml_writes_an_object_met_again_as_a_reference() {
+    ran_as_pwsh(
+        "$h = [ordered]@{V=1}; $h.Me = $h\n$a = @($h, $h)\nConvertTo-CliXml -InputObject $a",
+        "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\n  <Obj RefId=\"0\">\n    <TN RefId=\"0\">\n      <T>System.Object[]</T>\n      <T>System.Array</T>\n      <T>System.Object</T>\n    </TN>\n    <LST>\n      <Obj RefId=\"1\">\n        <TN RefId=\"1\">\n          <T>System.Collections.Specialized.OrderedDictionary</T>\n          <T>System.Object</T>\n        </TN>\n        <DCT>\n          <En>\n            <S N=\"Key\">V</S>\n            <I32 N=\"Value\">1</I32>\n          </En>\n          <En>\n            <S N=\"Key\">Me</S>\n            <Ref N=\"Value\" RefId=\"1\" />\n          </En>\n        </DCT>\n      </Obj>\n      <Ref RefId=\"1\" />\n    </LST>\n  </Obj>\n</Objs>\n",
+    );
+}
+
+/// A .NET collection made in the script (List[T], ArrayList, Queue, Stack, HashSet, New-Object's, a cast's) is named by its own type in text, GetType and -is, keeps it when cleared, and its ToArray is a typed array.
+#[test]
+fn collections_are_named_by_their_own_types() {
+    ran_as_pwsh(
+        "$l = [System.Collections.Generic.List[int]]::new(); $l.Add(1)\n$s = [System.Collections.Generic.List[string]]::new()\n$al = [System.Collections.ArrayList]::new(); [void]$al.Add(1)\n$q = [System.Collections.Generic.Queue[string]]::new()\n$st = [System.Collections.Stack]::new()\n$hs = [System.Collections.Generic.HashSet[string]]::new()\n$n = [System.Collections.Generic.List[System.Collections.Generic.List[int]]]::new()\n$o = New-Object System.Collections.Generic.List[object]\n$c = [System.Collections.Generic.List[int]]@(1, 2)\n\"x: $(@(1, $l, $s, $al, $q, $st, $hs, $n, $o, $c))\"\nforeach ($v in $l, $al, $q, $st, $hs, $n, $o, $c) { $v.GetType().Name; $v.GetType().ToString() }\n$l -is [array]; $l -is [System.Collections.Generic.List[int]]; $al -is [System.Collections.ArrayList]; @(1) -is [array]\n\"$l / $al\"\n$l2 = $l; $l2.Clear(); $l.GetType().Name\n$arr = $l.ToArray(); $arr.GetType().Name\n$cl = $al.Clone(); $cl.GetType().Name\n($l + 1).GetType().Name",
+        "x: 1 System.Collections.Generic.List`1[System.Int32] System.Collections.Generic.List`1[System.String] System.Collections.ArrayList System.Collections.Generic.Queue`1[System.String] System.Collections.Stack System.Collections.Generic.HashSet`1[System.String] System.Collections.Generic.List`1[System.Collections.Generic.List`1[System.Int32]] System.Collections.Generic.List`1[System.Object] System.Collections.Generic.List`1[System.Int32]\nList`1\nSystem.Collections.Generic.List`1[System.Int32]\nArrayList\nSystem.Collections.ArrayList\nQueue`1\nSystem.Collections.Generic.Queue`1[System.String]\nStack\nSystem.Collections.Stack\nHashSet`1\nSystem.Collections.Generic.HashSet`1[System.String]\nList`1\nSystem.Collections.Generic.List`1[System.Collections.Generic.List`1[System.Int32]]\nList`1\nSystem.Collections.Generic.List`1[System.Object]\nList`1\nSystem.Collections.Generic.List`1[System.Int32]\nFalse\nTrue\nTrue\nTrue\n1 / 1\nList`1\nInt32[]\nArrayList\nObject[]\n",
+    );
+}
+
+/// An ordered dictionary has no Clone, so calling it fails (a catch takes it), while a hashtable's and an ArrayList's give a copy of their own type.
+#[test]
+fn clone_of_an_ordered_dictionary_fails_as_in_powershell() {
+    ran_as_pwsh(
+        "try { $o = [ordered]@{ a = 1 }; $o.Clone() } catch { \"caught: $_\" }\n$h = @{ a = 1 }; $c = $h.Clone(); $c.a = 2; $h.a\n$al = [System.Collections.ArrayList]::new(); [void]$al.Add(1); $al.Clone().GetType().Name",
+        "caught: Method invocation failed because [System.Collections.Specialized.OrderedDictionary] does not contain a method named 'Clone'.\n1\nArrayList\n",
+    );
+}
+
+/// Output not on a terminal is 80 characters wide, as PowerShell's is: a table's row too long is cut with `…`, and a list's value wrapped under itself by words.
+#[test]
+fn long_cells_are_cut_and_list_values_wrapped_at_the_screens_width() {
+    ran_as_pwsh(
+        "$s = \"x\" * 200\n[ordered]@{ k = $s }\n[pscustomobject]@{ A = 1; B = $s }\n[pscustomobject]@{ A = $s; B = 1 }\n$s = \"word \" * 30\n[pscustomobject]@{ Name = 1; LongerName = $s }\n[ordered]@{ k = $s }\n$s = \"word \" * 30\n[pscustomobject]@{ A = 1; B = 2; C = 3; D = 4; Long = $s }\n[pscustomobject]@{ A = 1; B = 2; C = 3; D = 4; Long = (\"ab\" * 50) + \" tail\" }\n[pscustomobject]@{ A = 1; B = 2; C = 3; D = 4; Long = \"line1`nline2 \" + (\"z\" * 90) }",
+        "\nName                           Value\n----                           -----\nk                              xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\n\nA : 1\nB : xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n\nA : xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nB : 1\n\n\nName       : 1\nLongerName : word word word word word word word word word word word word word \n             word word word word word word word word word word word word word \n             word word word word \n\nk                              word word word word word word word word word wo…\n\nA    : 1\nB    : 2\nC    : 3\nD    : 4\nLong : word word word word word word word word word word word word word word \n       word word word word word word word word word word word word word word \n       word word \n\n\nA    : 1\nB    : 2\nC    : 3\nD    : 4\nLong : abababababababababababababababababababababababababababababababababababab\n       abababababababababababababab tail\n\n\nA    : 1\nB    : 2\nC    : 3\nD    : 4\nLong : line1\n       line2 zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n       zzzzzzzzzzzzzzzzzzzzzzzz\n\n\n",
     );
 }

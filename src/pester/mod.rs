@@ -84,7 +84,7 @@ pub fn module() -> Value {
     map.insert("Version", Value::Version(FOLLOWS.to_vec()));
     map.insert("Path", Value::Str("(built into proxsh)".into()));
     map.insert("ModuleBase", Value::Str("(built into proxsh)".into()));
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// A test's result, as Pester names it.
@@ -148,10 +148,10 @@ impl Failure {
         exception.insert("Message", Value::Str(self.message.clone()));
         let mut map = Map::new();
         map.insert("ToString", Value::Str(self.message.clone()));
-        map.insert("Exception", Value::Map(exception));
+        map.insert("Exception", Value::map(exception));
         map.insert("ScriptStackTrace", Value::Str(format!("at <ScriptBlock>, {}: line {}", self.file, self.line)));
         map.insert("FullyQualifiedErrorId", Value::Str(if self.exception.is_some() { "RuntimeException".into() } else { "PesterAssertionFailed".into() }));
-        Value::Map(map)
+        Value::map(map)
     }
 }
 
@@ -203,6 +203,8 @@ pub(crate) struct TestNode {
 pub(crate) struct FileNode {
     pub path: PathBuf,
     pub lines: Option<crate::shell::LineMap>,
+    /// Whether it runs with PowerShell's behaviors (`Script::powershell`)
+    pub powershell: bool,
     /// Its PowerShell, line by line, for the lines Should failed on
     pub text: Vec<String>,
     pub root: usize,
@@ -324,10 +326,10 @@ fn foreach_items(shell: &mut Shell, command: &str, name: &str, given: Option<&Va
     let items = match given {
         Value::Null | Value::List(_) if allow_empty && !given.truthy() => return Ok(Some(Vec::new())),
         Value::Null => None,
-        Value::List(items) if items.is_empty() => Some("an empty array"),
+        Value::List(items) if items.borrow().is_empty() => Some("an empty array"),
         _ => {
             return Ok(Some(match given.clone() {
-                Value::List(items) => items,
+                Value::List(items) => crate::value::owned(items).values,
                 one => vec![one],
             }));
         }
@@ -362,7 +364,7 @@ pub(crate) fn expand(shell: &Shell, name: &str, data: Option<&Value>) -> String 
             ("_", Some(item)) => item.clone(),
             // (`<_>` without an item of its own is its block's, as `$_` is)
             ("_", None) => shell.get_var("it"),
-            (key, Some(Value::Map(map))) if map.get_loose(key).is_some() => map.get_loose(key).cloned().unwrap_or_default(),
+            (key, Some(Value::Map(map))) if map.borrow().get_loose(key).is_some() => map.borrow().get_loose(key).cloned().unwrap_or_default(),
             (key, _) => shell.get_var(&crate::translate::variable_name(key)),
         };
         for field in parts {
@@ -379,7 +381,7 @@ pub(crate) fn expand(shell: &Shell, name: &str, data: Option<&Value>) -> String 
 fn value_text(value: &Value) -> String {
     let was = crate::value::set_powershell_text(true);
     let text = match value {
-        Value::Map(map) if map.1 == crate::value::MapKind::Table => "System.Collections.Hashtable".to_string(),
+        Value::Map(map) if map.borrow().1.is_table() => map.borrow().1.type_name().to_string(),
         other => other.to_text(),
     };
     crate::value::set_powershell_text(was);
@@ -390,7 +392,7 @@ fn value_text(value: &Value) -> String {
 fn set_data(shell: &mut Shell, data: Option<&Value>) {
     let Some(item) = data else { return };
     if let Value::Map(map) = item {
-        for (key, value) in &map.0 {
+        for (key, value) in &map.borrow().0 {
             shell.set_var(&crate::translate::variable_name(key), value.clone());
         }
     }
@@ -401,7 +403,7 @@ fn set_data(shell: &mut Shell, data: Option<&Value>) {
 pub(crate) fn block_of(value: &Value) -> Option<Rc<Block>> {
     match value {
         Value::Block(block) => Some(block.clone()),
-        Value::Map(map) if map.0.is_empty() => Some(Rc::new(Block { stmts: Vec::new(), source: String::new() })),
+        Value::Map(map) if map.borrow().0.is_empty() => Some(Rc::new(Block { stmts: Vec::new(), source: String::new() })),
         _ => None,
     }
 }

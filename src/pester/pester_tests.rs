@@ -33,8 +33,8 @@ fn names_fill_in_their_items_keys_and_variables() {
     inner.insert("Deep", Value::Int(3));
     let mut item = Map::table();
     item.insert("Name", Value::Str("one".into()));
-    item.insert("Inner", Value::Map(inner));
-    let item = Value::Map(item);
+    item.insert("Inner", Value::map(inner));
+    let item = Value::map(item);
     assert_eq!(super::expand(&shell, "<name> is <Inner.Deep>, <missing>!", Some(&item)), "one is 3, !");
     assert_eq!(super::expand(&shell, "<_>", Some(&Value::Str("x".into()))), "x");
     assert_eq!(super::expand(&shell, "a < b and <c d>", None), "a < b and <c d>");

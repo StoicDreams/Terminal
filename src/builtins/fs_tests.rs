@@ -81,6 +81,18 @@ fn ls_hides_files_as_the_computer_it_plays_does() {
     assert_eq!(listed("windows"), ".env,a.txt\n\n");
 }
 
+/// `ls -d` names folders themselves rather than what's in them, as Unix's ls -d does: `ls -d /tmp`, which pwsh runs
+/// as the program on Linux, was refused as a flag ls didn't have.
+#[test]
+fn ls_d_lists_folders_themselves() {
+    let dir = temp_dir("fs-ls-d");
+    std::fs::create_dir(dir.join("d")).unwrap();
+    std::fs::write(dir.join("d/inside.txt"), "x").unwrap();
+    std::fs::write(dir.join("f.txt"), "abc").unwrap();
+    let (out, err, code) = run(&dir, "ls -d d f.txt; ls -d");
+    assert_eq!((out.as_str(), err.as_str(), code), ("d\nf.txt\n.\n", "", 0));
+}
+
 #[test]
 fn ls_long_form_marks_folders_files_and_links() {
     let dir = temp_dir("fs-ls-long");

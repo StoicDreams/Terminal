@@ -25,7 +25,7 @@ fn process_value(process: &ProcessInfo, by_id: &HashMap<u32, &ProcessInfo>, dept
         _ => Value::Null,
     };
     map.insert("Parent", parent);
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// The ids named by values: numbers, or processes (maps with an Id).
@@ -421,7 +421,7 @@ fn start_spawned(shell: &mut Shell, args: &Args, what: String, words: Vec<String
     let cwd = args.text("dir").map(|d| shell.path(&d)).unwrap_or_else(|| shell.cwd.clone());
     let mut spawn = Spawn { cwd, ..shell.spawn(program.clone(), words) };
     if let Some(Value::Map(env)) = args.value("env") {
-        spawn.env = env.keys().filter_map(|k| env.get(k).filter(|v| !matches!(v, Value::Null)).map(|v| (k.clone(), v.to_text()))).collect();
+        spawn.env = env.borrow().keys().filter_map(|k| env.borrow().get(k).filter(|v| !matches!(v, Value::Null)).map(|v| (k.clone(), v.to_text()))).collect();
     }
     let name = crate::value::path_text(std::path::Path::new(&program));
     let name = name.rsplit(['/', '\\']).next().unwrap_or(&name).trim_end_matches(".exe").to_string();
@@ -448,7 +448,7 @@ fn start_spawned(shell: &mut Shell, args: &Args, what: String, words: Vec<String
             map.insert("ProcessName", Value::Str(name));
             map.insert("ExitCode", Value::Int(i64::from(code)));
             map.insert("HasExited", Value::Bool(true));
-            shell.emit(out, Value::Map(map));
+            shell.emit(out, Value::map(map));
         }
         return Ok(());
     }
@@ -460,7 +460,7 @@ fn start_spawned(shell: &mut Shell, args: &Args, what: String, words: Vec<String
         let mut map = Map::new();
         map.insert("Id", Value::Int(i64::from(id)));
         map.insert("ProcessName", Value::Str(name));
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -560,7 +560,7 @@ pub fn ports(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         map.insert("LocalPort", Value::Int(i64::from(listener.port)));
         map.insert("State", Value::Str("Listen".into()));
         map.insert("OwningProcess", Value::Int(i64::from(listener.pid)));
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -576,7 +576,7 @@ pub fn ip_addresses(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
         map.insert("Interface", Value::Str(address.interface));
         map.insert("Loopback", Value::Bool(address.loopback));
         map.insert("Up", Value::Bool(address.up));
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -606,12 +606,12 @@ pub fn net_interfaces(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> 
                 address.insert("IPAddressToString", Value::Str(a.address.clone()));
                 address.insert("ToString", Value::Str(a.address.clone()));
                 let mut entry = Map::new();
-                entry.insert("Address", Value::Map(address));
-                Value::Map(entry)
+                entry.insert("Address", Value::map(address));
+                Value::map(entry)
             })
             .collect();
-        map.insert("UnicastAddresses", Value::List(unicast));
-        shell.emit(out, Value::Map(map));
+        map.insert("UnicastAddresses", Value::list(unicast));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -736,7 +736,7 @@ pub fn fetch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         }
         let mut url = None;
         if let Value::Map(map) = params {
-            for (key, value) in map.0 {
+            for (key, value) in crate::value::owned(map).0 {
                 let flag = match key.to_lowercase().as_str() {
                     "uri" => {
                         url = Some(value);
@@ -782,7 +782,7 @@ pub fn fetch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         for h in given {
             match h {
                 Value::Map(map) => {
-                    for (k, v) in &map.0 {
+                    for (k, v) in &map.borrow().0 {
                         options.push(("header", format!("{k}: {}", v.to_text())));
                     }
                 }
@@ -848,8 +848,8 @@ pub fn fetch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let mut map = Map::new();
         map.insert("StatusCode", Value::Int(i64::from(status)));
         map.insert("Content", value);
-        map.insert("Headers", Value::Map(headers));
-        shell.emit(out, Value::Map(map));
+        map.insert("Headers", Value::map(headers));
+        shell.emit(out, Value::map(map));
     } else {
         shell.emit(out, value);
     }

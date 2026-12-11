@@ -67,7 +67,7 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         "ls",
         call.args,
         &call.bare,
-        &["a|all|force", "l|long", "R|recurse", "depth=", "dirs|directory", "files|file", "filter=", "name", "hidden"],
+        &["a|all|force", "l|long", "R|recurse", "depth=", "dirs|directory", "files|file", "filter=", "name", "hidden", "d|itself"],
     )?;
     let only_hidden = args.has("hidden");
     let depth = args.number("ls", "depth")?;
@@ -91,7 +91,8 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             }
             Err(_) => return failed("ls", format!("{}: no such file or folder", value.to_text())),
         };
-        if meta.is_dir() {
+        // (-d: a folder named is listed itself, not what's in it, as Unix's ls -d lists it)
+        if meta.is_dir() && !args.has("itself") {
             list_dir(shell.system.os(), &path, "", 0, most_depth, args.has("all") || only_hidden, &mut found);
         } else {
             let file = FileInfo::read(&path, value.to_text()).map_err(|e| crate::shell::Flow::Fail(format!("ls: {e}")))?;
@@ -174,7 +175,7 @@ pub fn cat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
             let path = path_of(shell, &value);
             let bytes = std::fs::read(&path).or_else(|e| failed("cat", format!("{}: {e}", value.to_text())))?;
-            shell.emit(out, Value::List(bytes.into_iter().map(|b| Value::Int(i64::from(b))).collect()));
+            shell.emit(out, Value::list(bytes.into_iter().map(|b| Value::Int(i64::from(b))).collect()));
         }
         return Ok(());
     }
@@ -568,6 +569,11 @@ pub fn exists(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             if text.is_empty() {
                 return false;
             }
+            if crate::value::powershell_text()
+                && let Some(found) = on_powershell_drive(shell, &text)
+            {
+                return found;
+            }
             let path = path_of(shell, value);
             match (args.has("file"), args.has("dir")) {
                 (true, _) => path.is_file(),
@@ -578,6 +584,25 @@ pub fn exists(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     shell.emit(out, Value::Bool(found));
     shell.status = if found { 0 } else { 1 };
     Ok(())
+}
+
+/// For a translated script, whether `env:NAME`, `variable:NAME` or `function:NAME` (a `\` or `/` after the colon
+/// too, the drive alone for its root) is there, as Test-Path reads PowerShell's drives; None for any other path.
+fn on_powershell_drive(shell: &Shell, text: &str) -> Option<bool> {
+    let (drive, name) = text.split_once(':')?;
+    let name = name.trim_start_matches(['\\', '/']);
+    let drive = drive.to_lowercase();
+    if !matches!(drive.as_str(), "env" | "variable" | "function") {
+        return None;
+    }
+    if name.is_empty() {
+        return Some(true);
+    }
+    Some(match drive.as_str() {
+        "env" => shell.env_var(name).is_some(),
+        "variable" => shell.has_var(&crate::translate::variable_name(name)),
+        _ => shell.function(name).is_some() || shell.function(&name.to_lowercase()).is_some(),
+    })
 }
 
 pub fn test(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {

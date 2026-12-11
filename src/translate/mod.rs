@@ -39,6 +39,35 @@ pub struct Translation {
     pub lines: Vec<usize>,
 }
 
+/// The first line of a script translated from PowerShell and kept as Proxy Terminal's language: a script that starts
+/// with it (after a `#!` line, if it has one) runs with PowerShell's behaviors, as the `.ps1` it came from does, such as
+/// writing True and False, finding a hashtable's keys in any case, and a hashtable being equal only to itself.
+pub const POWERSHELL_MARK: &str = "# proxsh: powershell";
+
+/// Whether a script's text starts with `POWERSHELL_MARK` (after a `#!` line, if it has one).
+pub fn marks_powershell(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    let first = match lines.next() {
+        Some(line) if line.starts_with("#!") => lines.next(),
+        other => other,
+    };
+    first.is_some_and(|line| line.trim().eq_ignore_ascii_case(POWERSHELL_MARK))
+}
+
+impl Translation {
+    /// The translation as a script of its own, to keep in a `.proxsh` file or a page's ` ```proxsh ` block: its text
+    /// marked (`POWERSHELL_MARK`) to run with PowerShell's behaviors, as the PowerShell it came from did. The mark goes
+    /// after a `#!` line, which must stay first.
+    pub fn script(&self) -> String {
+        match self.text.split_once('\n') {
+            Some((first, rest)) if first.starts_with("#!") => format!("{first}\n{POWERSHELL_MARK}\n{rest}"),
+            _ if self.text.starts_with("#!") => format!("{}\n{POWERSHELL_MARK}\n", self.text),
+            _ => format!("{POWERSHELL_MARK}\n{}", self.text),
+        }
+    }
+}
+
 /// Something in a script that isn't translated, and its line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Problem {

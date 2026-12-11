@@ -12,7 +12,7 @@ fn variable_object(name: &str, value: Value) -> Value {
     map.insert("Name", Value::Str(name.to_string()));
     map.insert("Value", value);
     map.insert("PSView", Value::Str("entry".into()));
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// A scope as PowerShell names it: (whether a variable is set in the outermost scope, as `$global:` and `$script:`
@@ -151,9 +151,9 @@ pub fn compare(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         if args.has("passthru") {
             return match &entry.item {
                 Value::Map(map) => {
-                    let mut map = map.clone();
+                    let mut map = map.borrow().clone();
                     map.insert("SideIndicator", Value::Str(side.into()));
-                    Value::Map(map)
+                    Value::map(map)
                 }
                 other => other.clone(),
             };
@@ -164,7 +164,7 @@ pub fn compare(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             None => map.insert("InputObject", entry.item.clone()),
         }
         map.insert("SideIndicator", Value::Str(side.into()));
-        Value::Map(map)
+        Value::map(map)
     };
     // (PowerShell's way: each new pair is matched with the other side's unmatched ones, within the sync window)
     let mut references = reference.into_items().into_iter().map(entry).collect::<Vec<_>>().into_iter();
@@ -287,7 +287,7 @@ pub fn from_string_data(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()>
             }
             map.insert(name, Value::Str(unescape(value.trim())));
         }
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -546,7 +546,7 @@ pub fn verbs(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         map.insert("AliasPrefix", Value::from(*prefix));
         map.insert("Group", Value::from(*group));
         map.insert("Description", Value::from(*description));
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
@@ -563,7 +563,7 @@ fn alias_object((name, definition, options): &Alias) -> Value {
     map.insert("DisplayName", Value::Str(format!("{name} -> {definition}")));
     map.insert("Options", Value::from(options.as_str()));
     map.insert("ToString", Value::from(name.as_str()));
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// Every alias: PowerShell's own, then the script's (which may replace one of PowerShell's, or take it away by
@@ -735,7 +735,7 @@ pub fn ps_host(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
         let mut map = Map::new();
         map.insert("Width", Value::Int(width as i64));
         map.insert("Height", Value::Int(height as i64));
-        Value::Map(map)
+        Value::map(map)
     };
     let width = crate::term::width();
     let mut raw = Map::new();
@@ -746,22 +746,22 @@ pub fn ps_host(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
     raw.insert("MaxWindowSize", size(width, 50));
     raw.insert("WindowTitle", Value::from("Proxy Terminal"));
     let mut ui = Map::new();
-    ui.insert("RawUI", Value::Map(raw));
+    ui.insert("RawUI", Value::map(raw));
     ui.insert("SupportsVirtualTerminal", Value::Bool(true));
     ui.insert("ToString", Value::from("System.Management.Automation.Internal.Host.InternalHostUserInterface"));
     let mut host = Map::new();
     host.insert("Name", Value::from("ConsoleHost"));
     host.insert("Version", Value::Version(vec![7, 5, 0]));
     host.insert("InstanceId", Value::Str(instance.clone()));
-    host.insert("UI", Value::Map(ui));
+    host.insert("UI", Value::map(ui));
     let culture = || {
         let mut map = Map::new();
         map.insert("LCID", Value::Int(1033));
         map.insert("Name", Value::from("en-US"));
         map.insert("DisplayName", Value::from("English (United States)"));
         map.insert("ToString", Value::from("en-US"));
-        map.insert("PSView", Value::List(vec![Value::Int(16), Value::Int(16)]));
-        Value::Map(map)
+        map.insert("PSView", Value::list(vec![Value::Int(16), Value::Int(16)]));
+        Value::map(map)
     };
     host.insert("CurrentCulture", culture());
     host.insert("CurrentUICulture", culture());
@@ -770,7 +770,7 @@ pub fn ps_host(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
     host.insert("IsRunspacePushed", Value::Bool(false));
     host.insert("Runspace", Value::from("System.Management.Automation.Runspaces.LocalRunspace"));
     host.insert("ToString", Value::from("System.Management.Automation.Internal.Host.InternalHost"));
-    shell.emit(out, Value::Map(host));
+    shell.emit(out, Value::map(host));
     Ok(())
 }
 
@@ -792,7 +792,7 @@ fn hex_bytes(value: &Value, encoding: &str) -> Result<(Vec<u8>, &'static str), S
         Value::Int(n) if i32::try_from(*n).is_ok() => ((*n as i32).to_le_bytes().to_vec(), "Int32 (System.Int32)"),
         Value::Int(n) => (n.to_le_bytes().to_vec(), "Int64 (System.Int64)"),
         Value::Float(f) => (f.to_le_bytes().to_vec(), "Double (System.Double)"),
-        Value::List(items) if items.iter().all(|i| matches!(i, Value::Int(0..=255))) => (items.iter().filter_map(Value::as_int).map(|b| b as u8).collect(), "Byte[] (System.Byte[])"),
+        Value::List(items) if items.borrow().iter().all(|i| matches!(i, Value::Int(0..=255))) => (items.borrow().iter().filter_map(Value::as_int).map(|b| b as u8).collect(), "Byte[] (System.Byte[])"),
         Value::List(_) => return Err("Cannot convert input of type 'System.Object[]' to hexadecimal. To view the hexadecimal formatting of its string representation, pipe it to the Out-String cmdlet before piping it to Format-Hex.".into()),
         other => return Err(format!("Cannot convert input of type '{}' to hexadecimal.", other.type_name())),
     })
@@ -838,13 +838,13 @@ pub fn hex(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             map.insert("Offset", Value::Int(offset));
             map.insert("Offset64", Value::Int(offset));
             map.insert("HexOffset", Value::Str(format!("{offset:016X}")));
-            map.insert("Bytes", Value::List(row.iter().map(|b| Value::Int(i64::from(*b))).collect()));
+            map.insert("Bytes", Value::list(row.iter().map(|b| Value::Int(i64::from(*b))).collect()));
             map.insert("HexBytes", Value::Str(row.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")));
             map.insert("Ascii", Value::Str(row.iter().map(|b| hex_char(*b)).collect()));
             map.insert("Label", Value::Str(label.clone()));
             map.insert("Path", Value::Str(path.clone()));
             map.insert("PSView", Value::from("hex"));
-            shell.emit(out, Value::Map(map));
+            shell.emit(out, Value::map(map));
         }
     }
     Ok(())
@@ -884,20 +884,20 @@ fn data_value(expr: &crate::translate::powershell::Expr) -> Option<Value> {
             Value::Float(f) => Value::Float(-f),
             _ => return None,
         },
-        Expr::Array(items) => Value::List(items.iter().map(data_value).collect::<Option<_>>()?),
+        Expr::Array(items) => Value::list(items.iter().map(data_value).collect::<Option<_>>()?),
         Expr::SubArray(block) => {
             let mut items = Vec::new();
             for stmt in &block.stmts {
                 match &stmt.kind {
                     crate::translate::powershell::K::Chain(chain) => match chain_value(&PsValue::Chain(chain.clone()))? {
-                        Value::List(list) => items.extend(list),
+                        Value::List(list) => items.extend(crate::value::owned(list)),
                         one => items.push(one),
                     },
                     crate::translate::powershell::K::Comment(_) => {}
                     _ => return None,
                 }
             }
-            Value::List(items)
+            Value::list(items)
         }
         Expr::Paren(inner) => chain_value(inner)?,
         Expr::Hash { entries, .. } => {
@@ -916,7 +916,7 @@ fn data_value(expr: &crate::translate::powershell::Expr) -> Option<Value> {
                 };
                 map.insert(key, value);
             }
-            Value::Map(map)
+            Value::map(map)
         }
         Expr::Bare(parts) if parts.iter().all(|p| matches!(p, StrPart::Text(_))) => {
             Value::Str(parts.iter().map(|p| if let StrPart::Text(t) = p { t.as_str() } else { "" }).collect())
@@ -1266,7 +1266,7 @@ pub fn ping_host(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             map.insert("BufferSize", Value::Int(buffer));
             map.insert("Status", Value::from(if ok { "Success" } else { "TimedOut" }));
             map.insert("PSView", Value::from("ping"));
-            shell.emit(out, Value::Map(map));
+            shell.emit(out, Value::map(map));
         }
         if args.has("quiet") {
             shell.emit(out, Value::Bool(answered));
@@ -1295,8 +1295,8 @@ fn html_text(text: &str) -> String {
 fn html_cell(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
-        Value::List(_) => "System.Object[]".into(),
-        Value::Map(map) if map.get("ToString").is_none() && map.1 == MapKind::Table => "System.Collections.Hashtable".into(),
+        Value::List(items) => items.borrow().type_name().into(),
+        Value::Map(map) if map.borrow().get("ToString").is_none() && map.borrow().1.is_table() => map.borrow().1.type_name().into(),
         Value::Bool(b) => if *b { "True".into() } else { "False".into() },
         other => html_text(&other.to_text()),
     }
@@ -1305,7 +1305,7 @@ fn html_cell(value: &Value) -> String {
 /// The properties ConvertTo-Html shows of a value: an object's fields, a hashtable's keys, text's Length.
 fn html_fields(value: &Value) -> Vec<(String, Value)> {
     match value {
-        Value::Map(map) => map.0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str())).cloned().collect(),
+        Value::Map(map) => map.borrow().0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str())).cloned().collect(),
         Value::Str(text) => vec![("Length".into(), Value::Int(text.chars().count() as i64))],
         Value::File(_) => ["Name", "Length", "DirectoryName", "FullName", "Extension", "LastWriteTime"].iter().map(|n| (n.to_string(), value.field(n).unwrap_or(Value::Null))).collect(),
         _ => Vec::new(),
@@ -1338,7 +1338,7 @@ pub fn to_html(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             lines.push(format!("<meta charset=\"{charset}\">"));
         }
         if let Some(Value::Map(meta)) = args.value("meta") {
-            for (name, content) in &meta.0 {
+            for (name, content) in &meta.borrow().0 {
                 lines.push(format!("<meta name=\"{name}\" content=\"{}\">", content.to_text()));
             }
         }
@@ -1396,13 +1396,13 @@ fn secure_string(text: &str) -> Value {
     map.insert("Secret", Value::Str(text.to_string()));
     map.insert("ToString", Value::from("System.Security.SecureString"));
     map.insert("PSView", Value::from("text"));
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// A SecureString's text (or text given as one).
 fn secret_of(value: &Value) -> String {
     match value {
-        Value::Map(map) => map.get("Secret").map(Value::to_text).unwrap_or_default(),
+        Value::Map(map) => map.borrow().get("Secret").map(Value::to_text).unwrap_or_default(),
         other => other.to_text(),
     }
 }
@@ -1413,8 +1413,8 @@ fn credential_object(user: &str, password: Value) -> Value {
     map.insert("UserName", Value::from(user));
     map.insert("Password", password);
     map.insert("ToString", Value::from("System.Management.Automation.PSCredential"));
-    map.insert("PSView", Value::List(vec![Value::Int(user.chars().count().max(8) as i64), Value::Int(-28)]));
-    Value::Map(map)
+    map.insert("PSView", Value::list(vec![Value::Int(user.chars().count().max(8) as i64), Value::Int(-28)]));
+    Value::map(map)
 }
 
 /// Text kept for this user alone, as Windows' DPAPI keeps it (the text in UTF-16, encrypted).
@@ -1507,7 +1507,7 @@ pub fn credential(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         map.insert("UserName", given.field("UserName").unwrap_or(Value::Null));
         map.insert("Password", Value::Str(given.field("Password").map(|p| secret_of(&p)).unwrap_or_default()));
         map.insert("Domain", Value::from(""));
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
         return Ok(());
     }
     let read = |shell: &mut Shell, secret: bool| -> String {
@@ -1549,7 +1549,7 @@ fn zone_object(id: &str, iana: bool, display: &str, standard: &str, daylight: &s
     map.insert("BaseUtcOffset", Value::Span(base_minutes as f64 * 60.0));
     map.insert("SupportsDaylightSavingTime", Value::Bool(dst));
     map.insert("ToString", Value::from(display));
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// Windows' time zones as its registry keeps them (`reg query ... /s`): each key's name, Display, Std and Dlt names,
@@ -1677,8 +1677,8 @@ pub fn psdrive(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         map.insert("Used", space.map(|(used, _)| Value::Int(used as i64)).unwrap_or(Value::Null));
         map.insert("Free", space.map(|(_, free)| Value::Int(free as i64)).unwrap_or(Value::Null));
         map.insert("Description", Value::Str(description));
-        map.insert("PSView", Value::List([14, -10, -13, 13, 26, 0].iter().map(|w| Value::Int(*w)).collect()));
-        shell.emit(out, Value::Map(map));
+        map.insert("PSView", Value::list([14, -10, -13, 13, 26, 0].iter().map(|w| Value::Int(*w)).collect()));
+        shell.emit(out, Value::map(map));
     }
     if shown == 0
         && let Some(name) = names.iter().find(|n| !crate::glob::is_pattern(n))
@@ -1749,38 +1749,40 @@ pub fn update_list(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         }
     }
     list.extend(items("add").unwrap_or_default());
-    shell.emit(out, Value::List(list));
+    shell.emit(out, Value::list(list));
     Ok(())
 }
 
 /// A value's .NET type, as ConvertTo-Xml names it.
-fn dotnet_type(value: &Value) -> &'static str {
-    match value {
+fn dotnet_type(value: &Value) -> String {
+    let name = match value {
         Value::Null => "System.Object",
         Value::Bool(_) => "System.Boolean",
         Value::Int(n) if i32::try_from(*n).is_ok() => "System.Int32",
         Value::Int(_) => "System.Int64",
         Value::Float(_) => "System.Double",
         Value::Str(_) | Value::File(_) => "System.String",
-        Value::List(_) => "System.Object[]",
-        Value::Map(map) if map.1 == MapKind::Table => "System.Collections.Hashtable",
-        Value::Map(_) => "System.Management.Automation.PSCustomObject",
+        Value::List(items) => return items.borrow().type_name().to_string(),
+        Value::Map(map) => map.borrow().1.type_name(),
         Value::Block(_) => "System.Management.Automation.ScriptBlock",
         Value::Date(_) => "System.DateTime",
         Value::Span(_) => "System.TimeSpan",
         Value::Version(_) => "System.Version",
-    }
+    };
+    name.to_string()
 }
 
 /// An object as PowerShell writes it as text inside another (`@{B=1}`).
 fn object_text(value: &Value) -> String {
+    // (A list or object holding itself is written once: where it's met again, as its type's name)
+    let Some(_walking) = crate::value::walk_into("object-text", value) else { return dotnet_type(value) };
     match value {
-        Value::Map(map) if map.1 == MapKind::Object && !map.0.iter().any(|(k, _)| k == "ToString") => {
-            let fields: Vec<String> = map.0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str())).map(|(k, v)| format!("{k}={}", object_text(v))).collect();
+        Value::Map(map) if map.borrow().1 == MapKind::Object && !map.borrow().0.iter().any(|(k, _)| k == "ToString") => {
+            let fields: Vec<String> = map.borrow().0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str())).map(|(k, v)| format!("{k}={}", object_text(v))).collect();
             format!("@{{{}}}", fields.join("; "))
         }
-        Value::Map(map) if map.1 == MapKind::Table => "System.Collections.Hashtable".into(),
-        Value::List(items) => items.iter().map(object_text).collect::<Vec<_>>().join(" "),
+        Value::Map(map) if map.borrow().1.is_table() => map.borrow().1.type_name().into(),
+        Value::List(items) => items.borrow().iter().map(object_text).collect::<Vec<_>>().join(" "),
         Value::Bool(b) => if *b { "True".into() } else { "False".into() },
         other => other.to_text(),
     }
@@ -1796,25 +1798,31 @@ fn xml_property(lines: &mut Vec<(usize, String)>, tag: &str, name: Option<&str>,
         attributes.push_str(&format!(" Type=\"{}\"", dotnet_type(value)));
     }
     let child = |lines: &mut Vec<(usize, String)>, name: Option<&str>, value: &Value| xml_property(lines, "Property", name, value, level + 1, depth, typed);
+    // (A list or map holding itself is written once: where it's met again, as its text)
+    let Some(_walking) = crate::value::walk_into("xml", value) else {
+        lines.push((level, format!("<{tag}{attributes}>{}</{tag}>", super::clixml::xml_escape(&dotnet_type(value)))));
+        return;
+    };
     match value {
         Value::Null => lines.push((level, format!("<{tag}{attributes} />"))),
         Value::List(items) => {
             lines.push((level, format!("<{tag}{attributes}>")));
-            for item in items {
+            for item in items.borrow().iter() {
                 child(lines, None, item);
             }
             lines.push((level, format!("</{tag}>")));
         }
-        Value::Map(map) if map.1 == MapKind::Table => {
+        Value::Map(map) if map.borrow().1.is_table() => {
             lines.push((level, format!("<{tag}{attributes}>")));
-            for (key, item) in &map.0 {
+            for (key, item) in &map.borrow().0 {
                 child(lines, Some("Key"), &Value::Str(key.clone()));
                 child(lines, Some("Value"), item);
             }
             lines.push((level, format!("</{tag}>")));
         }
-        Value::Map(map) if map.get("ToString").is_none() => {
+        Value::Map(map) if map.borrow().get("ToString").is_none() => {
             lines.push((level, format!("<{tag}{attributes}>")));
+            let map = map.borrow();
             let fields = map.0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str()));
             if level > depth {
                 // (Deeper than -Depth: the object as text, then its members as text)
@@ -1995,8 +2003,8 @@ fn xml_node(element: &super::clixml::Element) -> Value {
     for child in &element.children {
         let value = if child.attributes.is_empty() && child.children.is_empty() { Value::Str(child.text.clone()) } else { xml_node(child) };
         match map.0.iter_mut().find(|(k, _)| *k == child.name) {
-            Some((_, Value::List(items))) => items.push(value),
-            Some((_, had)) => *had = Value::List(vec![had.clone(), value]),
+            Some((_, Value::List(items))) => items.borrow_mut().push(value),
+            Some((_, had)) => *had = Value::list(vec![had.clone(), value]),
             None => map.insert(child.name.clone(), value),
         }
     }
@@ -2009,7 +2017,7 @@ fn xml_node(element: &super::clixml::Element) -> Value {
     map.insert("InnerXml", Value::Str(super::xpath::inner_xml(element)));
     map.insert("OuterXml", Value::Str(super::xpath::outer_xml(element)));
     map.insert("ToString", Value::Str(element.name.clone()));
-    Value::Map(map)
+    Value::map(map)
 }
 
 /// `select-xml --xpath path [--path] [texts or files]`: what an XPath finds in XML (or XML files, with --path), as
@@ -2040,7 +2048,7 @@ pub fn select_xml(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                     map.insert("InnerText", Value::Str(value.clone()));
                     map.insert("OuterXml", Value::Str(format!("{name}=\"{}\"", super::clixml::xml_escape(value).replace('"', "&quot;"))));
                     map.insert("ToString", Value::Str(name.clone()));
-                    Value::Map(map)
+                    Value::map(map)
                 }
                 super::xpath::Hit::Text(text) => {
                     let mut map = Map::new();
@@ -2049,14 +2057,14 @@ pub fn select_xml(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                     map.insert("Value", Value::Str(text.clone()));
                     map.insert("InnerText", Value::Str(text.clone()));
                     map.insert("ToString", Value::from("#text"));
-                    Value::Map(map)
+                    Value::map(map)
                 }
             };
             let mut result = Map::new();
             result.insert("Node", node);
             result.insert("Path", Value::Str(from.clone()));
             result.insert("Pattern", Value::Str(xpath.clone()));
-            shell.emit(out, Value::Map(result));
+            shell.emit(out, Value::map(result));
         }
     }
     Ok(())

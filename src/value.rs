@@ -20,12 +20,31 @@ pub enum MapKind {
     Object,
     /// Keys and values, as PowerShell's hashtable
     Table,
+    /// Keys and values, as PowerShell's `[ordered]` dictionary: a table, named as its own type
+    Ordered,
     /// The `splat` command's words (its one key, Splat), which a command given it takes as arguments of their own:
     /// made by that command alone, so data shaped like one (JSON's `{"Splat": [...]}`) stays data
     Splat,
     /// A regex match's Groups, by number and name: a collection PowerShell enumerates as its groups, so
     /// `$results.Matches.Groups[1]` is the first match's group 1
     Groups,
+}
+
+impl MapKind {
+    /// Whether it's keys and values (a hashtable or an ordered dictionary), not an object.
+    pub fn is_table(self) -> bool {
+        matches!(self, MapKind::Table | MapKind::Ordered)
+    }
+
+    /// The .NET type a map of this kind stands for, which PowerShell writes it as when it's text.
+    pub fn type_name(self) -> &'static str {
+        match self {
+            MapKind::Object => "System.Management.Automation.PSCustomObject",
+            MapKind::Table | MapKind::Splat => "System.Collections.Hashtable",
+            MapKind::Ordered => "System.Collections.Specialized.OrderedDictionary",
+            MapKind::Groups => "System.Text.RegularExpressions.GroupCollection",
+        }
+    }
 }
 
 impl PartialEq for Map {
@@ -204,8 +223,10 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Str(String),
-    List(Vec<Value>),
-    Map(Map),
+    /// A list, held where every copy of the value sees it: see `Shared`
+    List(Shared<Items>),
+    /// A map, held as a list is
+    Map(Shared<Map>),
     File(Rc<FileInfo>),
     Block(Rc<Block>),
     /// A moment, as PowerShell's DateTime: `date` gives one
@@ -214,6 +235,223 @@ pub enum Value {
     Span(f64),
     /// A version's numbers (`1.2.3`), as PowerShell's [version]: compared number by number
     Version(Vec<i64>),
+}
+
+/// A list's items or a map's entries, held once for every copy of the value that holds them. Proxy Terminal's own
+/// scripts treat values as values: a change to part of one held elsewhere too copies it first (`unshared`), so no
+/// other copy sees it. A script translated from PowerShell shares them as PowerShell shares its arrays, hashtables,
+/// collections and objects: a change made through one variable, parameter, item or `$_` is seen through every other
+/// holding it.
+pub type Shared<T> = Rc<std::cell::RefCell<T>>;
+
+/// A new shared list or map.
+pub fn shared<T>(value: T) -> Shared<T> {
+    Rc::new(std::cell::RefCell::new(value))
+}
+
+/// A list's items, and the .NET collection it stands for when it isn't a plain array (`Object[]`): a translated
+/// script's `[List[int]]::new()` is ``System.Collections.Generic.List`1[System.Int32]``, which it's written as in text
+/// and named by GetType and -is. It reads and changes as its `Vec` of items.
+#[derive(Clone, Debug, Default)]
+pub struct Items {
+    pub values: Vec<Value>,
+    /// The .NET type's full name, none for an array
+    pub kind: Option<Rc<str>>,
+}
+
+impl Items {
+    /// The .NET type it stands for: its collection's, else an array's.
+    pub fn type_name(&self) -> &str {
+        self.kind.as_deref().unwrap_or("System.Object[]")
+    }
+}
+
+impl std::ops::Deref for Items {
+    type Target = Vec<Value>;
+    fn deref(&self) -> &Vec<Value> {
+        &self.values
+    }
+}
+
+impl std::ops::DerefMut for Items {
+    fn deref_mut(&mut self) -> &mut Vec<Value> {
+        &mut self.values
+    }
+}
+
+impl From<Vec<Value>> for Items {
+    fn from(values: Vec<Value>) -> Self {
+        Items { values, kind: None }
+    }
+}
+
+impl From<Items> for Vec<Value> {
+    fn from(items: Items) -> Self {
+        items.values
+    }
+}
+
+impl IntoIterator for Items {
+    type Item = Value;
+    type IntoIter = std::vec::IntoIter<Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.into_iter()
+    }
+}
+
+/// The .NET name (as its type's ToString writes it) of the collection a PowerShell type literal names, when it's a
+/// list-like collection a list stands for: `System.Collections.Generic.List[int]` is
+/// ``System.Collections.Generic.List`1[System.Int32]``, `System.Collections.ArrayList` itself.
+pub fn collection_type(ty: &str) -> Option<String> {
+    let ty = ty.trim();
+    let (base, args) = match ty.find('[') {
+        Some(at) if ty.ends_with(']') => (&ty[..at], Some(&ty[at + 1..ty.len() - 1])),
+        _ => (ty, None),
+    };
+    let short = base.rsplit('.').next().unwrap_or(base).to_lowercase();
+    let generic = |space: &str, name: &str| -> Option<String> {
+        let args = split_type_args(args?);
+        let names: Vec<String> = args.iter().map(|a| dotnet_type_name(a)).collect();
+        Some(format!("{space}.{name}`{}[{}]", names.len(), names.join(",")))
+    };
+    match (short.as_str(), args.is_some()) {
+        ("list", true) => generic("System.Collections.Generic", "List"),
+        ("linkedlist", true) => generic("System.Collections.Generic", "LinkedList"),
+        ("queue", true) => generic("System.Collections.Generic", "Queue"),
+        ("stack", true) => generic("System.Collections.Generic", "Stack"),
+        ("hashset", true) => generic("System.Collections.Generic", "HashSet"),
+        ("sortedset", true) => generic("System.Collections.Generic", "SortedSet"),
+        ("collection", true) => generic("System.Collections.ObjectModel", "Collection"),
+        ("observablecollection", true) => generic("System.Collections.ObjectModel", "ObservableCollection"),
+        ("concurrentbag", true) => generic("System.Collections.Concurrent", "ConcurrentBag"),
+        ("concurrentqueue", true) => generic("System.Collections.Concurrent", "ConcurrentQueue"),
+        ("concurrentstack", true) => generic("System.Collections.Concurrent", "ConcurrentStack"),
+        ("arraylist", false) => Some("System.Collections.ArrayList".into()),
+        ("queue", false) => Some("System.Collections.Queue".into()),
+        ("stack", false) => Some("System.Collections.Stack".into()),
+        _ => None,
+    }
+}
+
+/// A generic type's arguments (`string,int`, `string,List[int]`), split at its top level.
+fn split_type_args(args: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0, 0);
+    for (i, c) in args.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(args[start..].trim());
+    parts
+}
+
+/// A PowerShell type literal's .NET name: its accelerator's (`int` is System.Int32), a collection's, or the name
+/// with `System.` before it when it hasn't it.
+pub fn dotnet_type_name(ty: &str) -> String {
+    let ty = ty.trim();
+    let ty = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(ty);
+    if let Some(collection) = collection_type(ty) {
+        return collection;
+    }
+    let known = match ty.to_lowercase().trim_start_matches("system.") {
+        "int" | "int32" => "System.Int32",
+        "long" | "int64" => "System.Int64",
+        "short" | "int16" => "System.Int16",
+        "byte" => "System.Byte",
+        "string" => "System.String",
+        "char" => "System.Char",
+        "bool" | "boolean" => "System.Boolean",
+        "double" => "System.Double",
+        "float" | "single" => "System.Single",
+        "decimal" => "System.Decimal",
+        "object" => "System.Object",
+        "datetime" => "System.DateTime",
+        "timespan" => "System.TimeSpan",
+        "version" => "System.Version",
+        "guid" => "System.Guid",
+        "hashtable" | "collections.hashtable" => "System.Collections.Hashtable",
+        "psobject" | "pscustomobject" => "System.Management.Automation.PSObject",
+        "scriptblock" => "System.Management.Automation.ScriptBlock",
+        _ => "",
+    };
+    if !known.is_empty() {
+        known.into()
+    } else if ty.to_lowercase().starts_with("system.") {
+        ty.into()
+    } else {
+        format!("System.{ty}")
+    }
+}
+
+/// What a shared list or map holds, taken out when nothing else holds it, else copied.
+pub fn owned<T: Clone>(held: Shared<T>) -> T {
+    Rc::try_unwrap(held).map(std::cell::RefCell::into_inner).unwrap_or_else(|held| held.borrow().clone())
+}
+
+/// Whether a change to part of a value is made where it is, seen by every copy holding it, as PowerShell's
+/// reference types are changed: while a translated script runs.
+pub fn changes_shared() -> bool {
+    powershell_text()
+}
+
+/// Makes a list or map this copy's own before it's changed, when others hold it too and changes aren't shared, so
+/// Proxy Terminal's own values stay values.
+pub fn unshared<T: Clone>(held: &mut Shared<T>) {
+    if Rc::strong_count(held) > 1 && !changes_shared() {
+        let copy = held.borrow().clone();
+        *held = shared(copy);
+    }
+}
+
+thread_local! {
+    /// The lists and maps each deep reading of a value (its text, its JSON, a comparison ...) is inside, by the
+    /// reading's name
+    static WALKS: std::cell::RefCell<Vec<(&'static str, *const ())>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A deep reading of a value inside one of its lists or maps, which it leaves when dropped.
+pub struct Walking(bool);
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        if self.0 {
+            WALKS.with(|walks| walks.borrow_mut().pop());
+        }
+    }
+}
+
+/// Where a value written as text in a translated script is: on its own, an item of a list, or a field of an object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Top,
+    List,
+    Object,
+}
+
+/// Enters a list or map on the deep reading named `walk` (any other value is entered at once). `None` when that
+/// reading is already inside it: the value holds itself, as a translated script's shared hashtable or list can
+/// (`$h.Me = $h`), and reading on would never end, so the reading stops there.
+pub fn walk_into(walk: &'static str, value: &Value) -> Option<Walking> {
+    let at = match value {
+        Value::List(items) => Rc::as_ptr(items).cast::<()>(),
+        Value::Map(map) => Rc::as_ptr(map).cast::<()>(),
+        _ => return Some(Walking(false)),
+    };
+    WALKS.with(|walks| {
+        let mut walks = walks.borrow_mut();
+        if walks.iter().any(|(w, p)| *w == walk && *p == at) {
+            return None;
+        }
+        walks.push((walk, at));
+        Some(Walking(true))
+    })
 }
 
 thread_local! {
@@ -262,6 +500,21 @@ impl From<i64> for Value {
 }
 
 impl Value {
+    /// A list of these items.
+    pub fn list(items: Vec<Value>) -> Value {
+        Value::List(shared(Items::from(items)))
+    }
+
+    /// A list standing for a .NET collection of this type (its full name).
+    pub fn collection(items: Vec<Value>, kind: &str) -> Value {
+        Value::List(shared(Items { values: items, kind: Some(Rc::from(kind)) }))
+    }
+
+    /// A value of this map.
+    pub fn map(map: Map) -> Value {
+        Value::Map(shared(map))
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Null => "null",
@@ -287,8 +540,8 @@ impl Value {
             Value::Int(n) => *n != 0,
             Value::Float(f) => *f != 0.0,
             Value::Str(s) => !s.is_empty(),
-            Value::List(l) => !l.is_empty(),
-            Value::Map(m) => !m.0.is_empty(),
+            Value::List(l) => !l.borrow().is_empty(),
+            Value::Map(m) => !m.borrow().0.is_empty(),
             Value::File(_) | Value::Block(_) | Value::Date(_) | Value::Version(_) => true,
             Value::Span(s) => *s != 0.0,
         }
@@ -305,9 +558,15 @@ impl Value {
             Value::Float(f) if POWERSHELL_TEXT.with(std::cell::Cell::get) => powershell_float(*f),
             Value::Float(f) => float_text(*f),
             Value::Str(s) => s.clone(),
-            Value::List(items) => items.iter().map(Value::to_text).collect::<Vec<_>>().join(" "),
+            // (A list holding itself is written once, its place in itself as its type's name)
+            Value::List(_) if powershell_text() => self.powershell_text_in(Within::Top),
+            Value::List(items) => match walk_into("text", self) {
+                Some(_walking) => items.borrow().iter().map(Value::to_text).collect::<Vec<_>>().join(" "),
+                None => "System.Object[]".into(),
+            },
             // (A map standing for a .NET object that writes itself as text, as an IP address does)
-            Value::Map(map) if map.get("ToString").is_some_and(|v| matches!(v, Value::Str(_))) => map.get("ToString").map(Value::to_text).unwrap_or_default(),
+            Value::Map(map) if map.borrow().get("ToString").is_some_and(|v| matches!(v, Value::Str(_))) => map.borrow().get("ToString").map(Value::to_text).unwrap_or_default(),
+            Value::Map(_) if powershell_text() => self.powershell_text_in(Within::Top),
             Value::Map(_) => crate::json::write(self, false),
             Value::File(f) => path_text(&f.path),
             Value::Block(b) => format!("{{{}}}", b.source),
@@ -317,13 +576,52 @@ impl Value {
         }
     }
 
+    /// A value as text where it's a field of an object (or a dictionary entry's value) in a translated script: a list or
+    /// hashtable by its type's name.
+    pub fn member_text(&self) -> String {
+        self.powershell_text_in(Within::Object)
+    }
+
+    /// A list or map as text in a translated script, as .NET's ToString writes it there: a list's items joined by
+    /// spaces (a list in it by its type's name, an object as nothing), a hashtable by its type's name, an object as
+    /// `@{name=value; ...}` (a list or hashtable in it by its type's name, an object as nothing).
+    fn powershell_text_in(&self, within: Within) -> String {
+        match self {
+            Value::Map(map) if map.borrow().get("ToString").is_some_and(|v| matches!(v, Value::Str(_))) => self.to_text(),
+            // (A collection in another, or met again inside itself, by its type's name)
+            Value::List(items) if within != Within::Top => items.borrow().type_name().into(),
+            Value::List(items) => match walk_into("text", self) {
+                Some(_walking) => items.borrow().iter().map(|item| item.powershell_text_in(Within::List)).collect::<Vec<_>>().join(" "),
+                None => items.borrow().type_name().into(),
+            },
+            Value::Map(map) if map.borrow().1 != MapKind::Object => map.borrow().1.type_name().into(),
+            // (PowerShell's object is empty text among a list's items or another object's fields)
+            Value::Map(_) if within != Within::Top => String::new(),
+            Value::Map(map) => match walk_into("text", self) {
+                Some(_walking) => {
+                    let map = map.borrow();
+                    let fields: Vec<String> = map.0.iter().filter(|(k, _)| !matches!(k.as_str(), "ToString" | "PSView" | "Secret")).map(|(k, v)| format!("{k}={}", v.powershell_text_in(Within::Object))).collect();
+                    format!("@{{{}}}", fields.join("; "))
+                }
+                None => "@{...}".into(),
+            },
+            other => other.to_text(),
+        }
+    }
+
     /// The lines it shows as when printed: each item of a list on its own, a file by its name, null as none.
     pub fn display_lines(&self, out: &mut Vec<String>) {
+        // (A list or map holding itself shows once: where it's met again, as its kind)
+        let Some(_walking) = walk_into("lines", self) else {
+            out.push(format!("[{}]", self.type_name()));
+            return;
+        };
         match self {
             Value::Null => {}
-            Value::List(items) => items.iter().for_each(|item| item.display_lines(out)),
+            Value::List(items) => items.borrow().iter().for_each(|item| item.display_lines(out)),
             Value::File(f) => out.push(f.name.clone()),
             Value::Map(map) => {
+                let map = map.borrow();
                 let mut line = String::from("{");
                 for (i, (k, v)) in map.0.iter().enumerate() {
                     let _ = write!(line, "{}{}: {}", if i > 0 { ", " } else { "" }, k, v.short_text());
@@ -337,10 +635,11 @@ impl Value {
 
     /// Text for a value inside a map or list shown on one line.
     fn short_text(&self) -> String {
+        let Some(_walking) = walk_into("short", self) else { return format!("[{}]", self.type_name()) };
         match self {
             Value::Str(s) => format!("{s:?}"),
             Value::List(items) => {
-                format!("[{}]", items.iter().map(Value::short_text).collect::<Vec<_>>().join(", "))
+                format!("[{}]", items.borrow().iter().map(Value::short_text).collect::<Vec<_>>().join(", "))
             }
             Value::Map(_) => crate::json::write(self, false),
             Value::Null => "null".into(),
@@ -351,10 +650,10 @@ impl Value {
     /// Its items, when a list, or itself as the only one (none for null), as commands take their input.
     pub fn into_items(self) -> Vec<Value> {
         match self {
-            Value::List(items) => items,
+            Value::List(items) => owned(items).values,
             Value::Null => Vec::new(),
             // (A match's groups go on as each group in PowerShell, as its GroupCollection does)
-            Value::Map(groups) if groups.1 == MapKind::Groups && powershell_text() => groups.0.into_iter().map(|(_, g)| g).collect(),
+            Value::Map(groups) if groups.borrow().1 == MapKind::Groups && powershell_text() => owned(groups).0.into_iter().map(|(_, g)| g).collect(),
             other => vec![other],
         }
     }
@@ -384,18 +683,19 @@ impl Value {
     /// map's `keys` and `values` are lists, unless the map has keys of those names.
     pub fn field(&self, name: &str) -> Option<Value> {
         let lower = name.to_lowercase();
-        if let Value::Map(map) = self
-            && let Some(found) = map.get_loose(name).or_else(|| map.get_loose(powershell_name(map, name)?))
-        {
-            return Some(found.clone());
+        if let Value::Map(map) = self {
+            let map = map.borrow();
+            if let Some(found) = map.get_loose(name).or_else(|| map.get_loose(powershell_name(&map, name)?)) {
+                return Some(found.clone());
+            }
         }
         match (self, lower.as_str()) {
             (Value::Null, "count" | "length") => return Some(Value::Int(0)),
             // (PowerShell's object is one, where its hashtable counts its keys)
-            (Value::Map(map), "count" | "length") if map.1 == MapKind::Object && powershell_text() => return Some(Value::Int(1)),
-            (Value::Map(map), "count" | "length") => return Some(Value::Int(map.0.len() as i64)),
-            (Value::Map(map), "keys") => return Some(Value::List(map.keys().map(|k| Value::Str(k.clone())).collect())),
-            (Value::Map(map), "values") => return Some(Value::List(map.0.iter().map(|(_, v)| v.clone()).collect())),
+            (Value::Map(map), "count" | "length") if map.borrow().1 == MapKind::Object && powershell_text() => return Some(Value::Int(1)),
+            (Value::Map(map), "count" | "length") => return Some(Value::Int(map.borrow().0.len() as i64)),
+            (Value::Map(map), "keys") => return Some(Value::list(map.borrow().keys().map(|k| Value::Str(k.clone())).collect())),
+            (Value::Map(map), "values") => return Some(Value::list(map.borrow().0.iter().map(|(_, v)| v.clone()).collect())),
             (Value::Str(s), "length") => return Some(Value::Int(s.chars().count() as i64)),
             (Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Block(_) | Value::Date(_) | Value::Span(_) | Value::Version(_), "count") => return Some(Value::Int(1)),
             (Value::File(_), "count") => return Some(Value::Int(1)),
@@ -416,21 +716,22 @@ impl Value {
                 };
                 Some(Value::Int(numbers.get(at).copied().unwrap_or(-1)))
             }
-            Value::List(items) if lower == "count" || lower == "length" => Some(Value::Int(items.len() as i64)),
-            // A field of every item, as PowerShell's member enumeration gives
+            Value::List(items) if lower == "count" || lower == "length" => Some(Value::Int(items.borrow().len() as i64)),
+            // A field of every item, as PowerShell's member enumeration gives (a list holding itself read once)
             Value::List(items) => {
-                let mut found: Vec<Value> = items.iter().filter_map(|item| item.field(name)).collect();
+                let _walking = walk_into("field", self)?;
+                let mut found: Vec<Value> = items.borrow().iter().filter_map(|item| item.field(name)).collect();
                 // (In PowerShell a field that is a list gives its items: `$results.Matches` is every match, not a list
                 // of each result's, 2026-12-10: `.Matches[0].Groups[1]` read nothing, and a Publish's version went
                 // back to 0.0.1)
                 if powershell_text() {
                     found = found.into_iter().flat_map(|v| match v {
-                        Value::List(inner) => inner,
-                        Value::Map(groups) if groups.1 == MapKind::Groups => groups.0.into_iter().map(|(_, g)| g).collect(),
+                        Value::List(inner) => owned(inner).values,
+                        Value::Map(groups) if groups.borrow().1 == MapKind::Groups => owned(groups).0.into_iter().map(|(_, g)| g).collect(),
                         other => vec![other],
                     }).collect();
                 }
-                if found.is_empty() { None } else { Some(Value::List(found)) }
+                if found.is_empty() { None } else { Some(Value::list(found)) }
             }
             _ => None,
         }
@@ -441,13 +742,16 @@ impl Value {
         match self {
             Value::List(items) => {
                 if let Value::List(many) = at {
-                    return Some(Value::List(many.iter().filter_map(|i| self.index(i)).collect()));
+                    // (Indexes in a list holding itself are read once)
+                    let _walking = walk_into("index", at)?;
+                    return Some(Value::list(many.borrow().iter().filter_map(|i| self.index(i)).collect()));
                 }
+                let items = items.borrow();
                 let i = at.as_int()?;
                 let i = if i < 0 { items.len() as i64 + i } else { i };
                 items.get(usize::try_from(i).ok()?).cloned()
             }
-            Value::Map(map) => map.get_loose(&at.to_text()).cloned(),
+            Value::Map(map) => map.borrow().get_loose(&at.to_text()).cloned(),
             Value::Str(s) => {
                 let i = at.as_int()?;
                 let count = s.chars().count() as i64;
@@ -623,8 +927,20 @@ pub fn equals(a: &Value, b: &Value) -> bool {
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Bool(x), Value::Str(s)) | (Value::Str(s), Value::Bool(x)) => s.eq_ignore_ascii_case(&x.to_string()),
-        (Value::List(x), Value::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| equals(a, b)),
-        (Value::Map(x), Value::Map(y)) => x == y,
+        // (The same list or map is equal to itself without reading it, so one holding itself can be compared)
+        (Value::List(x), Value::List(y)) if Rc::ptr_eq(x, y) => true,
+        (Value::Map(x), Value::Map(y)) if Rc::ptr_eq(x, y) => true,
+        // (A list or map holding itself, met again, is taken as equal there, so the comparison ends)
+        (Value::List(x), Value::List(y)) => {
+            let (Some(_a), Some(_b)) = (walk_into("equals", a), walk_into("equals-other", b)) else { return true };
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| equals(a, b))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            let (Some(_a), Some(_b)) = (walk_into("equals", a), walk_into("equals-other", b)) else { return true };
+            let (x, y) = (x.borrow(), y.borrow());
+            x.0.len() == y.0.len() && x.0.iter().zip(y.0.iter()).all(|((k, v), (l, w))| k == l && equals(v, w))
+        }
         (Value::File(x), Value::File(y)) => x.path == y.path,
         (Value::File(f), Value::Str(s)) | (Value::Str(s), Value::File(f)) => path_text(&f.path) == *s,
         (Value::Block(x), Value::Block(y)) => Rc::ptr_eq(x, y),
@@ -638,7 +954,80 @@ pub fn equals(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// How two values order: numbers by value (text that reads as one too), text by its characters.
+/// Whether two values are equal as PowerShell's -eq, -ne, -contains and -in find them, and a .NET collection's
+/// Contains, IndexOf and Remove: while a translated script runs a hashtable or object is equal only to itself, as
+/// .NET's reference types are (a map standing for a .NET value that writes itself as text, as an address, by its
+/// value); else as `equals`.
+pub fn equals_as_operator(a: &Value, b: &Value) -> bool {
+    if powershell_text()
+        && let (Value::Map(x), Value::Map(y)) = (a, b)
+        && x.borrow().get("ToString").is_none()
+    {
+        return Rc::ptr_eq(x, y);
+    }
+    if powershell_text()
+        && let (Value::List(x), Value::List(y)) = (a, b)
+    {
+        let Some(_walking) = walk_into("operator", a) else { return Rc::ptr_eq(x, y) };
+        let (x, y) = (x.borrow(), y.borrow());
+        return x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| equals_as_operator(a, b));
+    }
+    equals(a, b)
+}
+
+/// ASCII's spaces, punctuation and symbols in the order ICU's root collation (.NET's invariant culture) puts them.
+const CULTURE_PUNCTUATION: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
+
+/// A character's place in the culture's order: its primary weight (what it is: space and punctuation, then digits,
+/// then letters by their base letter), its accent, and whether it's a capital.
+fn culture_key(c: char) -> (u32, u8, bool) {
+    if let Some(at) = CULTURE_PUNCTUATION.find(c) {
+        return (100 + at as u32, 0, false);
+    }
+    if c.is_control() {
+        return (c as u32, 0, false);
+    }
+    if let Some(digit) = c.to_digit(10) {
+        return (3_000_000 + digit, 0, false);
+    }
+    if c.is_alphabetic() {
+        let upper = !c.is_lowercase() && c.is_uppercase();
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let (base, accent) = latin_base(lower);
+        return if base.is_ascii_lowercase() { (4_000_000 + (base as u32 - 'a' as u32), accent, upper) } else { (5_000_000 + base as u32, accent, upper) };
+    }
+    // (Other punctuation and symbols: after ASCII's, before the digits)
+    (1_000_000 + c as u32, 0, false)
+}
+
+/// A small Latin letter's base letter and its accent, numbered in the order the culture puts accents (none, acute,
+/// grave, circumflex, ring, diaeresis, tilde, cedilla, stroke).
+fn latin_base(c: char) -> (char, u8) {
+    match c {
+        'á' => ('a', 1), 'à' => ('a', 2), 'â' => ('a', 3), 'å' => ('a', 4), 'ä' => ('a', 5), 'ã' => ('a', 6),
+        'ç' => ('c', 7),
+        'é' => ('e', 1), 'è' => ('e', 2), 'ê' => ('e', 3), 'ë' => ('e', 5),
+        'í' => ('i', 1), 'ì' => ('i', 2), 'î' => ('i', 3), 'ï' => ('i', 5),
+        'ñ' => ('n', 6),
+        'ó' => ('o', 1), 'ò' => ('o', 2), 'ô' => ('o', 3), 'ö' => ('o', 5), 'õ' => ('o', 6), 'ø' => ('o', 8),
+        'ú' => ('u', 1), 'ù' => ('u', 2), 'û' => ('u', 3), 'ü' => ('u', 5),
+        'ý' => ('y', 1), 'ÿ' => ('y', 5),
+        _ => (c, 0),
+    }
+}
+
+/// Text in the order .NET's culture (ICU's root collation) puts it, as PowerShell sorts and compares text: by what
+/// each character is first (space, punctuation, digits, letters, `_` before `-`), then by accents, then, unless
+/// `ignore_case`, small letters before capitals.
+pub fn culture_order(a: &str, b: &str, ignore_case: bool) -> Ordering {
+    let (x, y): (Vec<_>, Vec<_>) = (a.chars().map(culture_key).collect(), b.chars().map(culture_key).collect());
+    x.iter().map(|k| k.0).cmp(y.iter().map(|k| k.0))
+        .then_with(|| x.iter().map(|k| k.1).cmp(y.iter().map(|k| k.1)))
+        .then_with(|| if ignore_case { Ordering::Equal } else { x.iter().map(|k| k.2).cmp(y.iter().map(|k| k.2)) })
+}
+
+/// How two values order: numbers by value (text that reads as one too), text by its characters (in a translated
+/// PowerShell script, in the culture's order, as PowerShell orders it).
 pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     // (A date, length of time or version compares with another, or with text that reads as one)
     match (a, b) {
@@ -671,6 +1060,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Null, _) => Some(Ordering::Less),
         (_, Value::Null) => Some(Ordering::Greater),
         (Value::List(_), _) | (_, Value::List(_)) | (Value::Map(_), _) | (_, Value::Map(_)) => None,
+        (Value::Str(x), Value::Str(y)) if powershell_text() => Some(culture_order(x, y, false)),
         _ => Some(a.to_text().cmp(&b.to_text())),
     }
 }
@@ -691,17 +1081,17 @@ mod tests {
 
     #[test]
     fn what_succeeds_as_a_condition() {
-        for falsy in [Value::Null, Value::Bool(false), Value::Int(0), Value::Str(String::new()), Value::List(vec![])] {
+        for falsy in [Value::Null, Value::Bool(false), Value::Int(0), Value::Str(String::new()), Value::list(vec![])] {
             assert!(!falsy.truthy(), "{falsy:?}");
         }
-        for truthy in [Value::Bool(true), Value::Int(-1), Value::Str("0".into()), Value::List(vec![Value::Null])] {
+        for truthy in [Value::Bool(true), Value::Int(-1), Value::Str("0".into()), Value::list(vec![Value::Null])] {
             assert!(truthy.truthy(), "{truthy:?}");
         }
     }
 
     #[test]
     fn values_as_text_and_as_printed_lines() {
-        let list = Value::List(vec![Value::from("a"), Value::Int(2), Value::Float(2.5), Value::Null]);
+        let list = Value::list(vec![Value::from("a"), Value::Int(2), Value::Float(2.5), Value::Null]);
         assert_eq!(list.to_text(), "a 2 2.5 ");
         let mut lines = Vec::new();
         list.display_lines(&mut lines);
@@ -710,21 +1100,21 @@ mod tests {
         map.insert("name", Value::from("app"));
         map.insert("port", Value::Int(80));
         let mut lines = Vec::new();
-        Value::Map(map).display_lines(&mut lines);
+        Value::map(map).display_lines(&mut lines);
         assert_eq!(lines, ["{name: \"app\", port: 80}"]);
     }
 
     #[test]
     fn indexes_count_from_the_end_when_negative_and_map_keys_match_loosely() {
-        let list = Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let list = Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
         assert_eq!(list.index(&Value::Int(-1)), Some(Value::Int(3)));
         assert_eq!(list.index(&Value::Int(5)), None);
         let mut map = Map::new();
         map.insert("Name", Value::from("x"));
-        let map = Value::Map(map);
+        let map = Value::map(map);
         assert_eq!(map.field("name"), Some(Value::from("x")));
         assert_eq!(map.field("Count"), Some(Value::Int(1)));
-        assert_eq!(map.field("keys"), Some(Value::List(vec![Value::from("Name")])));
+        assert_eq!(map.field("keys"), Some(Value::list(vec![Value::from("Name")])));
         assert_eq!(Value::Null.field("count"), Some(Value::Int(0)));
         assert_eq!(Value::from("abc").field("Length"), Some(Value::Int(3)));
         assert_eq!(Value::from("abc").field("count"), Some(Value::Int(1)));
@@ -796,17 +1186,17 @@ mod tests {
         map.insert("n", Value::Int(2));
         assert_eq!(map.remove("n"), Some(Value::Int(2)));
         assert_eq!(map.remove("n"), None);
-        let map = Value::Map(map);
-        assert_eq!(map.field("values"), Some(Value::List(vec![Value::from("y")])));
-        assert_eq!(map.field("keys"), Some(Value::List(vec![Value::from("Name")])));
+        let map = Value::map(map);
+        assert_eq!(map.field("values"), Some(Value::list(vec![Value::from("y")])));
+        assert_eq!(map.field("keys"), Some(Value::list(vec![Value::from("Name")])));
         assert_eq!(map.field("NAME"), Some(Value::from("y")));
         assert_eq!(map.field("other"), None);
         assert_eq!(map.index(&Value::from("name")), Some(Value::from("y")));
         assert_eq!(Value::Version(vec![1, 2]).field("Minor"), Some(Value::Int(2)));
         assert_eq!(Value::Version(vec![1, 2]).field("Build"), Some(Value::Int(-1)));
         assert_eq!(Value::Version(vec![1, 2]).field("Patch"), None);
-        let list = Value::List(vec![Value::from("a"), Value::from("b"), Value::from("c")]);
-        assert_eq!(list.index(&Value::List(vec![Value::Int(0), Value::Int(-1), Value::Int(9)])), Some(Value::List(vec![Value::from("a"), Value::from("c")])));
+        let list = Value::list(vec![Value::from("a"), Value::from("b"), Value::from("c")]);
+        assert_eq!(list.index(&Value::list(vec![Value::Int(0), Value::Int(-1), Value::Int(9)])), Some(Value::list(vec![Value::from("a"), Value::from("c")])));
         assert_eq!(list.index(&Value::Int(-4)), None);
         assert_eq!(list.field("Length"), Some(Value::Int(3)));
         assert_eq!(list.field("missing"), None);
@@ -849,8 +1239,8 @@ mod tests {
             (Value::from(1i64), "int"),
             (Value::Float(1.5), "float"),
             (Value::from(String::from("t")), "text"),
-            (Value::List(vec![]), "list"),
-            (Value::Map(Map::new()), "map"),
+            (Value::list(vec![]), "list"),
+            (Value::map(Map::new()), "map"),
             (Value::File(std::rc::Rc::new(FileInfo { name: "f".into(), path: "f".into(), kind: FileKind::File, size: 0, modified: None })), "file"),
             (block.clone(), "block"),
             (Value::Date(crate::clock::Date::utc(0)), "date"),
@@ -862,10 +1252,10 @@ mod tests {
         }
         assert_eq!(block.to_text(), "{echo hi}");
         let mut inner = Map::new();
-        inner.insert("k", Value::List(vec![Value::Null, Value::from("s"), Value::List(vec![Value::Int(1)])]));
-        inner.insert("m", Value::Map(Map::new()));
+        inner.insert("k", Value::list(vec![Value::Null, Value::from("s"), Value::list(vec![Value::Int(1)])]));
+        inner.insert("m", Value::map(Map::new()));
         let mut lines = Vec::new();
-        Value::Map(inner).display_lines(&mut lines);
+        Value::map(inner).display_lines(&mut lines);
         assert_eq!(lines, ["{k: [null, \"s\", [1]], m: {}}"]);
         assert_eq!(Value::Float(f64::NAN).as_int(), None);
         assert_eq!(Value::Float(1e300).as_int(), None);
@@ -896,8 +1286,8 @@ mod tests {
         assert!(equals(&block, &block.clone()) && !equals(&block, &Value::Block(std::rc::Rc::new(crate::parser::parse("x").unwrap()))));
         let mut a = Map::new();
         a.insert("k", Value::Int(1));
-        assert!(equals(&Value::Map(a.clone()), &Value::Map(a.clone())));
-        assert!(!equals(&Value::List(vec![]), &Value::Map(a)));
+        assert!(equals(&Value::map(a.clone()), &Value::map(a.clone())));
+        assert!(!equals(&Value::list(vec![]), &Value::map(a)));
         assert!(!equals(&Value::from("x"), &Value::Int(1)));
         assert_eq!(compare(&date("2026-01-02"), &Value::from("2026-01-01")), Some(Ordering::Greater));
         assert_eq!(compare(&Value::from("2026-01-01"), &date("2026-01-02")), Some(Ordering::Less));
@@ -910,7 +1300,7 @@ mod tests {
         assert_eq!(compare(&Value::Null, &Value::Null), Some(Ordering::Equal));
         assert_eq!(compare(&Value::Null, &Value::from("a")), Some(Ordering::Less));
         assert_eq!(compare(&Value::from("a"), &Value::Null), Some(Ordering::Greater));
-        assert_eq!(compare(&Value::List(vec![]), &Value::from("a")), None);
+        assert_eq!(compare(&Value::list(vec![]), &Value::from("a")), None);
         assert_eq!(compare(&Value::from("b"), &Value::from("a")), Some(Ordering::Greater));
         assert!(equals(&date("2026-01-01"), &Value::from("2026-01-01")));
     }

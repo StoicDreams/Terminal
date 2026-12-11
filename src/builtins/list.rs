@@ -57,12 +57,12 @@ pub fn entries(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             shell.emit(out, value);
             continue;
         };
-        for (key, item) in map.0 {
+        for (key, item) in crate::value::owned(map).0 {
             let mut entry = crate::value::Map::new();
             entry.insert("Key", Value::Str(key.clone()));
             entry.insert("Name", Value::Str(key));
             entry.insert("Value", item);
-            shell.emit(out, Value::Map(entry));
+            shell.emit(out, Value::map(entry));
         }
     }
     Ok(())
@@ -89,7 +89,7 @@ pub fn pick(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let mut map = crate::value::Map::new();
         let names: Vec<Value> = if fields.iter().any(|f| f.to_text() == "*") || fields.is_empty() {
             match &item {
-                Value::Map(m) => m.keys().map(|k| Value::Str(k.clone())).collect(),
+                Value::Map(m) => m.borrow().keys().map(|k| Value::Str(k.clone())).collect(),
                 _ => fields.clone(),
             }
         } else {
@@ -98,6 +98,7 @@ pub fn pick(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         for field in names {
             match field {
                 Value::Map(spec) => {
+                    let spec = spec.borrow().clone();
                     let name = spec.get_loose("Name").or_else(|| spec.get_loose("Label")).or_else(|| spec.get_loose("n")).or_else(|| spec.get_loose("l")).map(Value::to_text).unwrap_or_default();
                     let value = match spec.get_loose("Expression").or_else(|| spec.get_loose("e")) {
                         Some(Value::Block(block)) => crate::shell::collapse(shell.run_with_it(block, item.clone())?),
@@ -115,14 +116,16 @@ pub fn pick(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 }
             }
         }
-        shell.emit(out, Value::Map(map));
+        shell.emit(out, Value::map(map));
     }
     Ok(())
 }
 
-/// Values in order, text ignoring case (as PowerShell sorts), then as written.
-fn order(a: &Value, b: &Value) -> Ordering {
+/// Values in order, text ignoring case, then as written; in a translated PowerShell script, text in the culture's
+/// order as Sort-Object sorts it, minding case only when `case_sensitive` (text the same but for case keeps its order).
+fn order(a: &Value, b: &Value, case_sensitive: bool) -> Ordering {
     match (a, b) {
+        (Value::Str(x), Value::Str(y)) if crate::value::powershell_text() => crate::value::culture_order(x, y, !case_sensitive),
         (Value::Str(x), Value::Str(y)) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
         _ => compare(a, b).unwrap_or(Ordering::Equal),
     }
@@ -150,6 +153,7 @@ fn sort_keys(by: Option<&Value>) -> Res<Vec<(SortKey, bool)>> {
         match item {
             Value::Block(block) => keys.push((SortKey::Block(block), false)),
             Value::Map(map) => {
+                let map = map.borrow().clone();
                 let descending = map.get_loose("Descending").is_some_and(Value::truthy) || map.get_loose("Ascending").is_some_and(|v| !v.truthy());
                 match map.get_loose("Expression").or_else(|| map.get_loose("e")) {
                     Some(Value::Block(block)) => keys.push((SortKey::Block(block.clone()), descending)),
@@ -164,8 +168,9 @@ fn sort_keys(by: Option<&Value>) -> Res<Vec<(SortKey, bool)>> {
 }
 
 pub fn sort(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
-    let args = Args::parse("sort", call.args, &call.bare, &["by|property=", "r|reverse|descending", "u|unique", "i|ignore-case", "ordinal", "keep-nulls"])?;
+    let args = Args::parse("sort", call.args, &call.bare, &["by|property=", "r|reverse|descending", "u|unique", "i|ignore-case", "case-sensitive", "ordinal", "keep-nulls"])?;
     let ordinal = args.has("ordinal");
+    let case_sensitive = args.has("case-sensitive");
     let keys = sort_keys(args.value("by"))?;
     // (Sort-Object leaves a null out; a .NET list's Sort, which the translator sorts with --keep-nulls, keeps it)
     let items = subjects(call.input, args.rest.clone());
@@ -190,7 +195,7 @@ pub fn sort(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     keyed.sort_by(|(a, _), (b, _)| {
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
             // (--ordinal: text by its characters' codes alone, as StringComparer.Ordinal)
-            let order = if ordinal { x.to_text().cmp(&y.to_text()) } else { order(x, y) };
+            let order = if ordinal { x.to_text().cmp(&y.to_text()) } else { order(x, y, case_sensitive) };
             let order = if descending[i] != reverse { order.reverse() } else { order };
             if order != Ordering::Equal {
                 return order;
@@ -203,7 +208,19 @@ pub fn sort(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let same = |a: &Vec<Value>, b: &Vec<Value>| {
             a.iter().zip(b).all(|(a, b)| if ignore { equals(&crate::shell::fold_case(a.clone()), &crate::shell::fold_case(b.clone())) } else { equals(a, b) })
         };
-        keyed.dedup_by(|(a, _), (b, _)| same(a, b));
+        if crate::value::powershell_text() {
+            // (Sort-Object -Unique keeps the last of items it counts the same: 'b', 'B' gives B)
+            let mut kept: Vec<(Vec<Value>, Value)> = Vec::new();
+            for item in keyed {
+                match kept.last_mut() {
+                    Some(last) if same(&last.0, &item.0) => *last = item,
+                    _ => kept.push(item),
+                }
+            }
+            keyed = kept;
+        } else {
+            keyed.dedup_by(|(a, _), (b, _)| same(a, b));
+        }
     }
     keyed.into_iter().for_each(|(_, item)| shell.emit(out, item));
     Ok(())
@@ -573,7 +590,7 @@ pub fn measure(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             map.insert(name, if wanted(name) { value } else { Value::Null });
         }
     }
-    shell.emit(out, Value::Map(map));
+    shell.emit(out, Value::map(map));
     Ok(())
 }
 
@@ -585,8 +602,15 @@ pub(crate) fn without_nulls(items: Vec<Value>) -> Vec<Value> {
 }
 
 pub fn list(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    // (--of: a .NET collection's type, as a translated script's `[List[int]]::new()` makes one, which it's named by)
+    if call.args.first().is_some_and(|a| matches!(a, Value::Str(s) if s == "--of")) && call.bare.first() == Some(&true) {
+        let Some(kind) = call.args.get(1).map(Value::to_text) else { return failed("list", "--of needs a type") };
+        let items = subjects(call.input, call.args[2..].to_vec());
+        shell.emit(out, Value::collection(items, &kind));
+        return Ok(());
+    }
     let items = subjects(call.input, call.args);
-    shell.emit(out, Value::List(items));
+    shell.emit(out, Value::list(items));
     Ok(())
 }
 

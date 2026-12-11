@@ -38,14 +38,14 @@ fn defaults() -> Map {
         for (k, v) in pairs {
             map.insert(k, v);
         }
-        Value::Map(map)
+        Value::map(map)
     };
-    let none = || Value::List(Vec::new());
+    let none = || Value::list(Vec::new());
     let mut config = Map::new();
     config.insert(
         "Run",
         section(vec![
-            ("Path", Value::List(vec![Value::Str(".".into())])),
+            ("Path", Value::list(vec![Value::Str(".".into())])),
             ("ExcludePath", none()),
             ("ScriptBlock", none()),
             ("Container", none()),
@@ -101,34 +101,34 @@ const FOLLOWED: &[&str] = &[
 pub fn config(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut config = defaults();
     if let Some(Value::Map(given)) = call.args.first() {
-        for (section, settings) in &given.0 {
+        for (section, settings) in &given.borrow().0 {
             let Value::Map(settings) = settings else {
                 return Err(Flow::Error(format!("New-PesterConfiguration: {section} needs settings in a hashtable")));
             };
             let key = config.keys().find(|k| k.eq_ignore_ascii_case(section)).cloned().unwrap_or_else(|| section.clone());
             let mut held = match config.get(&key) {
-                Some(Value::Map(held)) => held.clone(),
+                Some(Value::Map(held)) => held.borrow().clone(),
                 _ => Map::new(),
             };
-            for (name, value) in &settings.0 {
+            for (name, value) in &settings.borrow().0 {
                 let name = held.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned().unwrap_or_else(|| name.clone());
                 held.insert(name, value.clone());
             }
-            config.insert(key, Value::Map(held));
+            config.insert(key, Value::map(held));
         }
     }
-    shell.emit(out, Value::Map(config));
+    shell.emit(out, Value::map(config));
     Ok(())
 }
 
 /// A setting of a configuration (a section's, by name in any case), its `.Value` when it was set as Pester's own.
 fn setting(config: &Map, section: &str, name: &str) -> Value {
     let value = match config.get_loose(section) {
-        Some(Value::Map(settings)) => settings.get_loose(name).cloned().unwrap_or_default(),
+        Some(Value::Map(settings)) => settings.borrow().get_loose(name).cloned().unwrap_or_default(),
         _ => Value::Null,
     };
     match value {
-        Value::Map(map) if map.get_loose("Value").is_some() => map.get_loose("Value").cloned().unwrap_or_default(),
+        Value::Map(map) if map.borrow().get_loose("Value").is_some() => map.borrow().get_loose("Value").cloned().unwrap_or_default(),
         other => other,
     }
 }
@@ -146,14 +146,14 @@ fn not_followed(config: &Map) -> Vec<String> {
     let mut found = Vec::new();
     for (section, settings) in &config.0 {
         let Value::Map(settings) = settings else { continue };
-        for (name, _) in &settings.0 {
+        for (name, _) in &settings.borrow().0 {
             let full = format!("{section}.{name}");
             if FOLLOWED.iter().any(|f| f.eq_ignore_ascii_case(&full)) {
                 continue;
             }
             let given = setting(config, section, name);
             let default = setting(&defaults, section, name);
-            if !crate::value::equals(&given, &default) && !(matches!(given, Value::Null) && matches!(&default, Value::List(l) if l.is_empty())) {
+            if !crate::value::equals(&given, &default) && !(matches!(given, Value::Null) && matches!(&default, Value::List(l) if l.borrow().is_empty())) {
                 found.push(full);
             }
         }
@@ -190,7 +190,7 @@ fn settings(config: &Map) -> Settings {
 pub fn invoke(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("pester-invoke", call.args, &call.bare, &["configuration=", "path=*", "exclude-path=*", "output=", "passthru", "full-name=*"])?;
     let mut config = match args.value("configuration") {
-        Some(Value::Map(config)) => config.clone(),
+        Some(Value::Map(config)) => config.borrow().clone(),
         Some(other) => return Err(Flow::Error(format!("Invoke-Pester: -Configuration needs New-PesterConfiguration's, not a {}", other.type_name()))),
         None => defaults(),
     };
@@ -239,9 +239,14 @@ pub fn invoke(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 
 /// Sets a configuration's setting (its section's, by name in any case).
 fn put_setting(config: &mut Map, section: &str, name: &str, value: Value) {
-    if let Some(Value::Map(settings)) = config.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(section)).map(|(_, v)| v) {
+    if let Some(held) = config.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(section)).map(|(_, v)| v)
+        && let Value::Map(settings) = held
+    {
+        // (A copy of the section changed, so the configuration a script passed in stays as it was)
+        let mut settings = settings.borrow().clone();
         let key = settings.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned().unwrap_or_else(|| name.to_string());
         settings.insert(key, value);
+        *held = Value::map(settings);
     }
 }
 
@@ -253,7 +258,7 @@ struct PowerShell<'a> {
 }
 
 /// A test file read and translated, or why it couldn't be.
-type Loaded = Result<(crate::ast::Block, Option<crate::shell::LineMap>), String>;
+type Loaded = Result<crate::shell::Script, String>;
 
 /// Runs the test file a Pester command was called in outside Invoke-Pester (run as a script of its own), as Pester
 /// does: the file's tests run, and the rest of the script doesn't.
@@ -480,7 +485,8 @@ fn run_files(shell: &mut Shell, settings: &Settings, screen: &Screen, files: Vec
         _ => None,
     };
     for (path, loaded) in files {
-        let lines = loaded.as_ref().ok().and_then(|(_, lines)| lines.clone());
+        let lines = loaded.as_ref().ok().and_then(|script| script.lines.clone());
+        let powershell = loaded.as_ref().map_or_else(|_| crate::shell::is_powershell(&path), |script| script.powershell);
         let text = std::fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_string).collect();
         let file = with_runner(shell, |r| {
             r.blocks.push(BlockNode {
@@ -502,12 +508,12 @@ fn run_files(shell: &mut Shell, settings: &Settings, screen: &Screen, files: Vec
                 ms: 0.0,
             });
             let root = r.blocks.len() - 1;
-            r.files.push(FileNode { path: path.clone(), lines: lines.clone(), text, root, failed: None, ms: 0.0, foreign: false });
+            r.files.push(FileNode { path: path.clone(), lines: lines.clone(), powershell, text, root, failed: None, ms: 0.0, foreign: false });
             r.files.len() - 1
         })
         .expect("the run");
         match &loaded {
-            Ok((block, _)) => discover(shell, file, block)?,
+            Ok(script) => discover(shell, file, &script.block)?,
             Err(message) => match foreign.as_ref().and_then(|found| found.iter().find(|c| same_file(&field(c, "file").to_text(), &path))) {
                 Some(container) => {
                     with_runner(shell, |r| adopt(r, file, container));
@@ -547,9 +553,9 @@ fn run_files(shell: &mut Shell, settings: &Settings, screen: &Screen, files: Vec
         return Ok(());
     }
     for file in 0..count {
-        let (path, lines, root, failed, foreign) = with_runner(shell, |r| {
+        let (path, lines, powershell, root, failed, foreign) = with_runner(shell, |r| {
             let f = &r.files[file];
-            (f.path.clone(), f.lines.clone(), f.root, f.failed.is_some(), f.foreign)
+            (f.path.clone(), f.lines.clone(), f.powershell, f.root, f.failed.is_some(), f.foreign)
         })
         .expect("the run");
         let mut tests = Vec::new();
@@ -566,7 +572,7 @@ fn run_files(shell: &mut Shell, settings: &Settings, screen: &Screen, files: Vec
         }
         let started = Instant::now();
         let functions = shell.kept_functions();
-        let was = shell.enter_file(&path, lines);
+        let was = shell.enter_file(&path, lines, powershell);
         let result = run_block(shell, screen, root);
         shell.leave_file(was);
         shell.put_back_functions(functions);
@@ -581,16 +587,16 @@ fn run_files(shell: &mut Shell, settings: &Settings, screen: &Screen, files: Vec
 /// Runs a file to find its tests: its code, and its blocks' bodies, with BeforeDiscovery's. Functions and variables
 /// it makes are gone after, as discovery's are in Pester.
 fn discover(shell: &mut Shell, file: usize, block: &crate::ast::Block) -> Res<()> {
-    let (path, lines, root) = with_runner(shell, |r| {
+    let (path, lines, powershell, root) = with_runner(shell, |r| {
         r.discovering = true;
         let f = &r.files[file];
         r.stack = vec![f.root];
-        (f.path.clone(), f.lines.clone(), f.root)
+        (f.path.clone(), f.lines.clone(), f.powershell, f.root)
     })
     .expect("the run");
     let started = Instant::now();
     let functions = shell.kept_functions();
-    let was = shell.enter_file(&path, lines);
+    let was = shell.enter_file(&path, lines, powershell);
     let result = shell.run_block(block, &mut Out::Discard);
     let result = match result {
         Ok(()) | Err(Flow::Return(_)) => Ok(None),
@@ -1080,7 +1086,7 @@ fn join_and(parts: &[String]) -> String {
 }
 
 fn list(items: Vec<Value>) -> Value {
-    Value::List(items)
+    Value::list(items)
 }
 
 /// The results as Pester passes them back: Result, the counts, Tests (each with its Name, Path, Result, Duration,
@@ -1099,13 +1105,13 @@ fn results(summary: &Summary) -> Value {
         let mut block = Map::new();
         block.insert("File", Value::Str(t.file.clone()));
         block.insert("ToString", Value::Str(String::new()));
-        map.insert("ScriptBlock", Value::Map(block));
+        map.insert("ScriptBlock", Value::map(block));
         map.insert("StartLine", Value::Int(t.line as i64));
         map.insert("Executed", Value::Bool(matches!(t.outcome, Outcome::Passed | Outcome::Failed)));
         map.insert("Passed", Value::Bool(t.outcome == Outcome::Passed));
         map.insert("Skipped", Value::Bool(t.outcome == Outcome::Skipped));
         map.insert("ShouldRun", Value::Bool(t.outcome != Outcome::NotRun));
-        Value::Map(map)
+        Value::map(map)
     };
     let tests: Vec<Value> = summary.tests.iter().map(test_value).collect();
     let of = |outcome: Outcome| list(summary.tests.iter().filter(|t| t.outcome == outcome).map(test_value).collect());
@@ -1128,7 +1134,7 @@ fn results(summary: &Summary) -> Value {
             map.insert("TotalCount", Value::Int(counts.iter().sum::<usize>() as i64));
             map.insert("Duration", Value::Span(c.ms / 1000.0));
             map.insert("Passed", Value::Bool(c.result != "Failed"));
-            Value::Map(map)
+            Value::map(map)
         })
         .collect();
     let count = |n: usize| Value::Int(n as i64);
@@ -1152,7 +1158,7 @@ fn results(summary: &Summary) -> Value {
     map.insert("NotRun", of(Outcome::NotRun));
     map.insert("FailedBlocks", list(summary.failed_blocks.iter().cloned().map(Value::Str).collect()));
     map.insert("FailedContainers", list(summary.containers.iter().filter(|c| !c.errors.is_empty()).map(|c| Value::Str(c.file.clone())).collect()));
-    Value::Map(Map(map.0, MapKind::Object))
+    Value::map(Map(map.0, MapKind::Object))
 }
 
 /// What PowerShell's Pester is asked to write back of its run, read into the runner's own results.
@@ -1163,7 +1169,7 @@ const PROJECTION: &str = "[ordered]@{ ms = [double]$r.Duration.TotalMilliseconds
 fn with_powershell(shell: &mut Shell, pwsh: &str, config: &Map, settings: &Settings, out: &mut Out) -> Res<()> {
     let dir = handover_dir(shell)?;
     let (config_path, result_path) = (dir.join("config.json"), dir.join("result.json"));
-    std::fs::write(&config_path, crate::json::write(&Value::Map(config.clone()), false)).map_err(|e| Flow::Error(format!("Invoke-Pester: {e}")))?;
+    std::fs::write(&config_path, crate::json::write(&Value::map(config.clone()), false)).map_err(|e| Flow::Error(format!("Invoke-Pester: {e}")))?;
     let script = format!("{}\n{PROJECTION} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath {} -Encoding utf8", handover_start(&config_path), quote_path(&result_path));
     let args = vec![Value::Str("-NoProfile".into()), Value::Str("-NonInteractive".into()), Value::Str("-Command".into()), Value::Str(script)];
     shell.run_named(pwsh, args, vec![false; 4], None, &mut Out::Print)?;
@@ -1397,12 +1403,12 @@ const FILES_PROJECTION: &str = "function Get-ProxshLines($e) { try { $l = & (Get
 /// from it is one Pester didn't finish.
 fn with_powershell_files(shell: &mut Shell, powershell: PowerShell, files: &[PathBuf]) -> Res<Vec<Value>> {
     let mut config = powershell.config.clone();
-    put_setting(&mut config, "Run", "Path", Value::List(files.iter().map(|f| Value::Str(crate::value::path_text(f))).collect()));
-    put_setting(&mut config, "Run", "ExcludePath", Value::List(Vec::new()));
+    put_setting(&mut config, "Run", "Path", Value::list(files.iter().map(|f| Value::Str(crate::value::path_text(f))).collect()));
+    put_setting(&mut config, "Run", "ExcludePath", Value::list(Vec::new()));
     put_setting(&mut config, "Output", "Verbosity", Value::Str("None".into()));
     let dir = handover_dir(shell)?;
     let (config_path, result_path) = (dir.join("config.json"), dir.join("result.json"));
-    std::fs::write(&config_path, crate::json::write(&Value::Map(config), false)).map_err(|e| Flow::Error(format!("Invoke-Pester: {e}")))?;
+    std::fs::write(&config_path, crate::json::write(&Value::map(config), false)).map_err(|e| Flow::Error(format!("Invoke-Pester: {e}")))?;
     let script = format!(
         "{}\n{FILES_PROJECTION}\nConvertTo-Json -Depth 100 -InputObject $o | Set-Content -LiteralPath {} -Encoding utf8",
         handover_start(&config_path),

@@ -37,14 +37,14 @@ fn values_are_written_and_read_back() {
     let mut object = Map::new();
     object.insert("Name", Value::Str("n".into()));
     object.insert("Nothing", Value::Null);
-    object.insert("Inner", Value::Map({
+    object.insert("Inner", Value::map({
         let mut inner = Map::new();
         inner.insert("Deep", Value::Int(5_000_000_000));
         inner
     }));
     let mut table = Map::table();
     table.insert("k", Value::Float(f64::INFINITY));
-    let values = vec![Value::Map(object), Value::Map(table), Value::List(vec![Value::Bool(false), Value::Span(1.5), Value::Version(vec![1, 2])]), Value::Str("x".into())];
+    let values = vec![Value::map(object), Value::map(table), Value::list(vec![Value::Bool(false), Value::Span(1.5), Value::Version(vec![1, 2])]), Value::Str("x".into())];
     let text = write(&values);
     // (A type's names are written once, then referred to)
     assert_eq!(text.matches("<TN RefId").count(), 3);

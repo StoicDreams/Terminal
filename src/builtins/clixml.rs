@@ -260,6 +260,9 @@ struct Writer {
     text: String,
     objects: usize,
     types: Vec<&'static str>,
+    /// The lists and maps written so far, with their reference numbers: one met again (held twice, or holding
+    /// itself) is written as a `<Ref>` to it, as PowerShell's serializer writes it
+    written: Vec<(*const (), usize)>,
 }
 
 impl Writer {
@@ -276,6 +279,12 @@ impl Writer {
                 self.text.push_str(&format!("{pad}  </TN>\n"));
             }
         }
+    }
+
+    /// A `<Ref>` to a list or map already written, when it was.
+    fn reference(&self, at: *const (), pad: &str, n: &str) -> Option<String> {
+        let (_, id) = self.written.iter().find(|(p, _)| *p == at)?;
+        Some(format!("{pad}<Ref{n} RefId=\"{id}\" />\n"))
     }
 
     fn value(&mut self, value: &Value, name: Option<&str>, depth: usize) {
@@ -298,12 +307,17 @@ impl Writer {
             Value::Span(secs) => simple("TS", duration_text(*secs)),
             Value::Version(v) => simple("Version", v.iter().map(i64::to_string).collect::<Vec<_>>().join(".")),
             Value::List(items) => {
+                if let Some(line) = self.reference(std::rc::Rc::as_ptr(items).cast(), &pad, &n) {
+                    self.text.push_str(&line);
+                    return;
+                }
                 let id = self.objects;
+                self.written.push((std::rc::Rc::as_ptr(items).cast(), id));
                 self.objects += 1;
                 self.text.push_str(&format!("{pad}<Obj{n} RefId=\"{id}\">\n"));
                 self.type_names("list", &["System.Object[]", "System.Array", "System.Object"], &pad);
                 self.text.push_str(&format!("{pad}  <LST>\n"));
-                for item in items {
+                for item in items.borrow().iter() {
                     self.value(item, None, depth + 2);
                 }
                 self.text.push_str(&format!("{pad}  </LST>\n{pad}</Obj>\n"));
@@ -311,17 +325,27 @@ impl Writer {
             }
             Value::Map(map) => {
                 // (A map standing for a .NET value that writes itself as text is that text)
-                if let Some(Value::Str(text)) = map.get("ToString") {
+                if let Some(Value::Str(text)) = map.borrow().get("ToString") {
                     self.text.push_str(&simple("S", encode_text(text)));
                     return;
                 }
+                if let Some(line) = self.reference(std::rc::Rc::as_ptr(map).cast(), &pad, &n) {
+                    self.text.push_str(&line);
+                    return;
+                }
                 let id = self.objects;
+                self.written.push((std::rc::Rc::as_ptr(map).cast(), id));
                 self.objects += 1;
                 self.text.push_str(&format!("{pad}<Obj{n} RefId=\"{id}\">\n"));
-                if map.1 == MapKind::Table {
-                    self.type_names("table", &["System.Collections.Hashtable", "System.Object"], &pad);
+                if map.borrow().1 == MapKind::Ordered {
+                    self.type_names("ordered", &["System.Collections.Specialized.OrderedDictionary", "System.Object"], &pad);
+                }
+                if map.borrow().1.is_table() {
+                    if map.borrow().1 != MapKind::Ordered {
+                        self.type_names("table", &["System.Collections.Hashtable", "System.Object"], &pad);
+                    }
                     self.text.push_str(&format!("{pad}  <DCT>\n"));
-                    for (key, item) in &map.0 {
+                    for (key, item) in &map.borrow().0 {
                         self.text.push_str(&format!("{pad}    <En>\n"));
                         self.value(&Value::Str(key.clone()), Some("Key"), depth + 3);
                         self.value(item, Some("Value"), depth + 3);
@@ -331,7 +355,7 @@ impl Writer {
                 } else {
                     self.type_names("object", &["System.Management.Automation.PSCustomObject", "System.Object"], &pad);
                     self.text.push_str(&format!("{pad}  <MS>\n"));
-                    for (key, item) in map.0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str())) {
+                    for (key, item) in map.borrow().0.iter().filter(|(k, _)| !crate::ps_format::VIEW_KEYS.contains(&k.as_str())) {
                         self.value(item, Some(key), depth + 2);
                     }
                     self.text.push_str(&format!("{pad}  </MS>\n"));
@@ -346,7 +370,7 @@ impl Writer {
 
 /// Values as one CLIXML document, as ConvertTo-CliXml writes them (with no line end after it).
 pub fn write(values: &[Value]) -> String {
-    let mut writer = Writer { text: String::from("<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\n"), objects: 0, types: Vec::new() };
+    let mut writer = Writer { text: String::from("<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\n"), objects: 0, types: Vec::new(), written: Vec::new() };
     for value in values {
         writer.value(value, None, 1);
     }
@@ -377,9 +401,11 @@ struct Refs {
 
 /// How many values a value is made of.
 fn value_count(value: &Value) -> usize {
+    // (A list or map holding itself counts once)
+    let Some(_walking) = crate::value::walk_into("count", value) else { return 1 };
     match value {
-        Value::List(items) => 1 + items.iter().map(value_count).sum::<usize>(),
-        Value::Map(map) => 1 + map.0.iter().map(|(_, v)| value_count(v)).sum::<usize>(),
+        Value::List(items) => 1 + items.borrow().iter().map(value_count).sum::<usize>(),
+        Value::Map(map) => 1 + map.borrow().0.iter().map(|(_, v)| value_count(v)).sum::<usize>(),
         _ => 1,
     }
 }
@@ -413,7 +439,7 @@ fn value_of(element: &Element, refs: &mut Refs, offset: &dyn Fn(i64) -> i32) -> 
         }
         "Obj" => {
             let value = if let Some(list) = ["LST", "IE", "STK", "QUE"].iter().find_map(|n| element.child(n)) {
-                Value::List(list.children.iter().map(|c| value_of(c, refs, offset)).collect::<Result<_, _>>()?)
+                Value::list(list.children.iter().map(|c| value_of(c, refs, offset)).collect::<Result<_, _>>()?)
             } else if let Some(dict) = element.child("DCT") {
                 let mut map = Map::table();
                 for entry in dict.children.iter().filter(|c| c.name == "En") {
@@ -421,14 +447,14 @@ fn value_of(element: &Element, refs: &mut Refs, offset: &dyn Fn(i64) -> i32) -> 
                     let item = entry.children.iter().find(|c| c.attribute("N") == Some("Value")).map(|v| value_of(v, refs, offset)).transpose()?.unwrap_or(Value::Null);
                     map.insert(key.to_text(), item);
                 }
-                Value::Map(map)
+                Value::map(map)
             } else if let Some(members) = element.child("MS").or_else(|| element.child("Props")) {
                 let mut map = Map::new();
                 for member in &members.children {
                     let name = member.attribute("N").map(decode_text).unwrap_or_default();
                     map.insert(name, value_of(member, refs, offset)?);
                 }
-                Value::Map(map)
+                Value::map(map)
             } else if let Some(text) = element.child("ToString") {
                 Value::Str(decode_text(&text.text))
             } else {

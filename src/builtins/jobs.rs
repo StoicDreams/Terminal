@@ -15,7 +15,8 @@ pub enum Plain {
     Int(i64),
     Float(f64),
     Str(String),
-    List(Vec<Plain>),
+    /// A list's items, and the .NET collection it stands for (none for an array)
+    List(Vec<Plain>, Option<String>),
     Map(Vec<(String, Plain)>, MapKind),
     File(FileInfo),
     /// A block, by its text
@@ -27,14 +28,21 @@ pub enum Plain {
 
 impl Plain {
     pub fn from(value: &Value) -> Self {
+        // (A list or map holding itself is carried once: where it's met again, as its type's name)
+        let Some(_walking) = crate::value::walk_into("plain", value) else {
+            return Plain::Str(match value {
+                Value::Map(map) => map.borrow().1.type_name().into(),
+                _ => "System.Object[]".into(),
+            });
+        };
         match value {
             Value::Null => Plain::Null,
             Value::Bool(b) => Plain::Bool(*b),
             Value::Int(n) => Plain::Int(*n),
             Value::Float(f) => Plain::Float(*f),
             Value::Str(s) => Plain::Str(s.clone()),
-            Value::List(items) => Plain::List(items.iter().map(Plain::from).collect()),
-            Value::Map(map) => Plain::Map(map.0.iter().map(|(k, v)| (k.clone(), Plain::from(v))).collect(), map.1),
+            Value::List(items) => Plain::List(items.borrow().iter().map(Plain::from).collect(), items.borrow().kind.as_deref().map(str::to_string)),
+            Value::Map(map) => Plain::Map(map.borrow().0.iter().map(|(k, v)| (k.clone(), Plain::from(v))).collect(), map.borrow().1),
             Value::File(file) => Plain::File((**file).clone()),
             Value::Block(block) => Plain::Block(block.source.clone()),
             Value::Date(date) => Plain::Date(*date),
@@ -50,8 +58,9 @@ impl Plain {
             Plain::Int(n) => Value::Int(n),
             Plain::Float(f) => Value::Float(f),
             Plain::Str(s) => Value::Str(s),
-            Plain::List(items) => Value::List(items.into_iter().map(Plain::value).collect()),
-            Plain::Map(entries, kind) => Value::Map(Map(entries.into_iter().map(|(k, v)| (k, v.value())).collect(), kind)),
+            Plain::List(items, None) => Value::list(items.into_iter().map(Plain::value).collect()),
+            Plain::List(items, Some(kind)) => Value::collection(items.into_iter().map(Plain::value).collect(), &kind),
+            Plain::Map(entries, kind) => Value::map(Map(entries.into_iter().map(|(k, v)| (k, v.value())).collect(), kind)),
             Plain::File(file) => Value::File(std::rc::Rc::new(file)),
             // (A block read again from its text; text when it can't be)
             Plain::Block(source) => match crate::parser::parse(&source) {
@@ -181,8 +190,8 @@ impl Job {
         map.insert("HasMoreData", Value::Bool(self.more()));
         map.insert("Location", Value::from(if self.thread { "PowerShell" } else { "localhost" }));
         map.insert("Command", Value::Str(self.command.clone()));
-        map.insert("PSView", Value::List([6, 15, 15, 13, 15, 20, 0].iter().map(|w| Value::Int(*w)).collect()));
-        Value::Map(map)
+        map.insert("PSView", Value::list([6, 15, 15, 13, 15, 20, 0].iter().map(|w| Value::Int(*w)).collect()));
+        Value::map(map)
     }
 }
 
@@ -272,7 +281,7 @@ fn chosen(shell: &Shell, values: Vec<Value>) -> Res<Vec<usize>> {
     let mut found = Vec::new();
     for value in values {
         let id = match &value {
-            Value::Map(map) => map.get("Id").and_then(Value::as_int),
+            Value::Map(map) => map.borrow().get("Id").and_then(Value::as_int),
             other => other.as_int(),
         };
         match id.and_then(|id| shell.jobs.iter().position(|j| i64::from(j.id) == id)) {
@@ -300,7 +309,7 @@ pub fn job(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             shell.next_job_id += if thread { 1 } else { 2 };
             let name = args.text("name").unwrap_or_else(|| format!("Job{id}"));
             let using: Vec<(String, Plain)> = match args.value("using") {
-                Some(Value::Map(map)) => map.0.iter().map(|(k, v)| (k.clone(), Plain::from(v))).collect(),
+                Some(Value::Map(map)) => map.borrow().0.iter().map(|(k, v)| (k.clone(), Plain::from(v))).collect(),
                 _ => Vec::new(),
             };
             let job_args: Vec<Plain> = args.value("args").map(|a| a.clone().into_items().iter().map(Plain::from).collect()).unwrap_or_default();
