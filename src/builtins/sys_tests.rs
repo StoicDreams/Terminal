@@ -324,13 +324,13 @@ fn ps_modules_looks_in_powershells_usual_folders_when_no_path_is_set() {
 fn ps_block_translates_powershell_into_a_block() {
     assert_eq!(ok("let b = (ps-block \"Write-Output 'from ps'\"); run $b; type-name $b"), "from ps\nScriptBlock\n");
     assert!(fails("ps-block").contains("ps-block: needs PowerShell's text"));
-    assert!(fails("ps-block 'class X {}'").contains("ps-block: line 1: 'class' isn't translated"));
+    assert!(fails("ps-block 'class X { [int] $N }'").contains("ps-block: line 1: the class X (only a class whose properties and methods are all static is) isn't translated"));
 }
 
 #[test]
 fn clear_help_history_true_and_false() {
-    assert_eq!(ok("clear"), "\x1b[2J\x1b[3J\x1b[H");
-    assert_eq!(ok("help pwd"), "pwd\n  The folder\n");
+    assert_eq!(ok("clear"), "\x1b[H\x1b[2J\x1b[3J");
+    assert_eq!(ok("help pwd"), "pwd [--ps]\n  The folder (--ps as PowerShell's PathInfo, its Path shown as a table)\n");
     assert!(fails("help nothing").contains("help: no built-in command 'nothing'"));
     let (mut shell, out, _) = shell_in(&temp_dir("history"), programs());
     shell.history = vec!["ls".into(), "cd src".into()];

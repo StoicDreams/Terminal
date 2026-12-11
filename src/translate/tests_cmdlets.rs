@@ -41,10 +41,10 @@ fn locations() {
         ("Pop-Location", "popd\n"),
         ("Pop-Location -StackName s", "popd\n"),
         ("popd", "popd\n"),
-        ("Get-Location", "pwd\n"),
-        ("pwd", "pwd\n"),
-        ("gl", "pwd\n"),
-        ("Get-Location > here.txt", "pwd > here.txt\n"),
+        ("Get-Location", "pwd --ps\n"),
+        ("pwd", "pwd --ps\n"),
+        ("gl", "pwd --ps\n"),
+        ("Get-Location > here.txt", "pwd --ps > here.txt\n"),
     ]);
 }
 
@@ -107,11 +107,14 @@ fn streams_that_show_nothing() {
         ("Write-Progress -Activity a", ""),
         ("Set-StrictMode -Version Latest", ""),
         ("$x | Out-Default", "$x\n"),
-        ("$x | Format-Table", "$x\n"),
-        ("$x | Format-List", "$x\n"),
+        ("$x | Format-Table", "$x | format-table\n"),
+        ("$x | Format-Table -AutoSize -Wrap", "$x | format-table\n"),
+        ("$x | ft Name, Size -HideTableHeaders", "$x | format-table --property ([\"Name\", \"Size\"]) --hide-headers\n"),
+        ("$x | Format-List", "$x | format-table --list\n"),
+        ("Format-List -InputObject $x -Property Name", "format-table --list --property Name $x\n"),
         ("$x | Format-Wide", "$x\n"),
-        ("$x | ft", "$x\n"),
-        ("$x | fl", "$x\n"),
+        ("$x | ft", "$x | format-table\n"),
+        ("$x | fl", "$x | format-table --list\n"),
     ]);
 }
 
@@ -163,10 +166,10 @@ fn set_add_content_and_out_file() {
         ("Add-Content -Path a.txt -Value 'more' -NoNewline", "save -a -n a.txt \"more\"\n"),
         ("sc a.txt 'x'", "save a.txt \"x\"\n"),
         ("ac a.txt 'x'", "save -a a.txt \"x\"\n"),
-        ("$x | Out-File a.txt", "$x | save a.txt\n"),
-        ("$x | Out-File -FilePath a.txt -Append", "$x | save -a a.txt\n"),
-        ("$x | Out-File -Path a.txt -Width 200", "$x | save a.txt\n"),
-        ("Out-File a.txt -InputObject $x -NoNewline", "save -n a.txt $x\n"),
+        ("$x | Out-File a.txt", "$x | save --format a.txt\n"),
+        ("$x | Out-File -FilePath a.txt -Append", "$x | save --format -a a.txt\n"),
+        ("$x | Out-File -Path a.txt -Width 200", "$x | save --format a.txt\n"),
+        ("Out-File a.txt -InputObject $x -NoNewline", "save --format -n a.txt $x\n"),
     ]);
     refuses(&[
         ("Set-Content -Value 'x'", "line 1: set-content without a path isn't translated"),
@@ -176,11 +179,11 @@ fn set_add_content_and_out_file() {
 #[test]
 fn join_path() {
     translates(&[
-        ("Join-Path a b", "join-path a b\n"),
-        ("Join-Path -Path a -ChildPath b", "join-path a b\n"),
-        ("Join-Path a b c", "join-path a b c\n"),
-        ("Join-Path a b -AdditionalChildPath c", "join-path a b c\n"),
-        ("Join-Path $PSScriptRoot 'x.txt'", "join-path $scriptdir \"x.txt\"\n"),
+        ("Join-Path a b", "join-path --ps a b\n"),
+        ("Join-Path -Path a -ChildPath b", "join-path --ps a b\n"),
+        ("Join-Path a b c", "join-path --ps a b c\n"),
+        ("Join-Path a b -AdditionalChildPath c", "join-path --ps a b c\n"),
+        ("Join-Path $PSScriptRoot 'x.txt'", "join-path --ps $scriptdir \"x.txt\"\n"),
     ]);
     refuses(&[
         ("Join-Path a b -Resolve", "line 1: Join-Path -Resolve isn't translated"),
@@ -190,13 +193,13 @@ fn join_path() {
 #[test]
 fn split_path() {
     translates(&[
-        ("Split-Path a/b/c.txt", "dirname a/b/c.txt\n"),
-        ("Split-Path a/b/c.txt -Parent", "dirname a/b/c.txt\n"),
+        ("Split-Path a/b/c.txt", "dirname --ps a/b/c.txt\n"),
+        ("Split-Path a/b/c.txt -Parent", "dirname --ps a/b/c.txt\n"),
         ("Split-Path a/b/c.txt -Leaf", "basename a/b/c.txt\n"),
         ("Split-Path a/b/c.txt -LeafBase", "basename --stem a/b/c.txt\n"),
         ("Split-Path a/b/c.txt -Extension", "basename --ext a/b/c.txt\n"),
         ("Split-Path -Path $p -Leaf", "basename $p\n"),
-        ("Split-Path -LiteralPath $p", "dirname $p\n"),
+        ("Split-Path -LiteralPath $p", "dirname --ps $p\n"),
     ]);
     refuses(&[
         ("Split-Path $p -Qualifier", "line 1: Split-Path -Qualifier isn't translated"),
@@ -587,7 +590,9 @@ fn other_shapes_of_output() {
         ("cls", "clear\n"),
         ("clear", "clear\n"),
         ("$x | Out-Null", "$x | ignore\n"),
-        ("$x | Out-String", "$x | join \"\\n\"\n"),
+        ("$x | Out-String", "$x | out-string\n"),
+        ("$x | Out-String -Stream", "$x | out-string --stream\n"),
+        ("Out-String -InputObject $x -NoNewline", "out-string --no-newline $x\n"),
         ("$x | Out-Host", "$x | each { print $it }\n"),
         ("$x | oh", "$x | each { print $it }\n"),
     ]);
@@ -1058,8 +1063,8 @@ fn other_parameters_of_cmdlets() {
         ("$x | Where-Object Name -Value", "$x | where { $it.name }\n"),
         ("Get-ChildItem \"$dir/a b\"", "ls \"$dir/a b\"\n"),
         ("Get-ChildItem \"a$true$false$null\"", "ls aTrueFalse\n"),
-        ("Get-ChildItem \"a$PWD\"", "ls \"a$(pwd)\"\n"),
-        ("Get-ChildItem \"$(Get-Location)/a\"", "ls \"$(pwd)/a\"\n"),
+        ("Get-ChildItem \"a$PWD\"", "ls \"a$((pwd --ps))\"\n"),
+        ("Get-ChildItem \"$(Get-Location)/a\"", "ls \"$(pwd --ps)/a\"\n"),
         ("Test-Path \"a$true\"", "exists aTrue\n"),
         ("tool a\"b c\"d", "tool \"ab cd\"\n"),
         ("Write-Output a$x", "\"a$x\"\n"),
@@ -1483,7 +1488,7 @@ fn portable_secrets() {
         ("Get-Credential", "credential\n"),
         ("Get-Credential -UserName bob -Message 'Sign in' -Title 'App'", "credential --user bob --message \"Sign in\" --title \"App\"\n"),
         ("Get-Credential bob", "credential --user bob\n"),
-        ("$c.GetNetworkCredential().Password", "(credential --network $c).Password\n"),
+        ("$c.GetNetworkCredential().Password", "(credential --network (dotnet-target $c)).Password\n"),
     ]);
     refuses(&[
         ("ConvertTo-SecureString $saved -Key $key", "line 1: ConvertTo-SecureString -Key isn't translated"),

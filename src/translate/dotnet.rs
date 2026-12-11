@@ -35,6 +35,8 @@ pub enum Kind {
     StartInfo,
     /// A job Start-Job or Start-ThreadJob started, whose State is read as it is now
     Job,
+    /// A Stopwatch, whose time is read as it is now
+    Stopwatch,
 }
 
 /// Whether an expression is a member of a variable (`$PSStyle.Formatting.Error`), however deep.
@@ -104,6 +106,20 @@ pub fn short_type(ty: &str) -> String {
     base.rsplit('.').next().unwrap_or(base).to_lowercase()
 }
 
+/// A method's name as .NET writes it, for `dotnet-string`'s failures.
+pub(super) fn method_name(lower: &str) -> &'static str {
+    match lower {
+        "substring" => "Substring",
+        "remove" => "Remove",
+        "insert" => "Insert",
+        "indexof" => "IndexOf",
+        "lastindexof" => "LastIndexOf",
+        "padleft" => "PadLeft",
+        "padright" => "PadRight",
+        _ => "Replace",
+    }
+}
+
 /// `list`'s `--of` for a typed array (`int[]` is ``System.Int32[]``), so it's named as its type.
 fn array_of(ty: &str) -> String {
     let element = ty.trim_end_matches("[]");
@@ -116,6 +132,11 @@ fn collection_of(ty: &str) -> String {
 }
 
 /// What a type makes, when it's one the translation keeps in a variable.
+/// Whether a type is .NET's Stopwatch.
+pub fn is_stopwatch(ty: &str) -> bool {
+    matches!(ty.to_lowercase().trim_start_matches("system.").trim_start_matches("diagnostics."), "stopwatch")
+}
+
 pub fn kind_of_type(ty: &str, args: &[Expr]) -> Option<Kind> {
     let ignore = args.iter().any(|a| matches!(a, Expr::Static(_, n) if n.to_lowercase().contains("ignorecase")));
     let generic = ty.contains('[');
@@ -258,6 +279,16 @@ impl Emitter {
     /// Members that aren't a value's own field: $PSStyle's codes, .GetType()'s Name, a [ref]'s Value.
     pub(super) fn typed_member(&mut self, target: &Expr, lower: &str) -> Option<Ex> {
         // (A job's state is as it is now, not as when it started)
+        // (A stopwatch's time is as it is now)
+        if self.kind_of(target) == Some(Kind::Stopwatch) && matches!(lower, "elapsed" | "elapsedmilliseconds" | "isrunning") {
+            let watch = self.word(target);
+            let what = match lower {
+                "elapsed" => "elapsed",
+                "elapsedmilliseconds" => "ms",
+                _ => "running",
+            };
+            return Some(Ex::atom(format!("(stopwatch {what} {watch})")));
+        }
         if self.kind_of(target) == Some(Kind::Job) && matches!(lower, "state" | "hasmoredata") {
             let job = self.word(target);
             let field = if lower == "state" { "State" } else { "HasMoreData" };
@@ -281,7 +312,9 @@ impl Emitter {
             && method.eq_ignore_ascii_case("GetType")
             && args.is_empty()
         {
+            // (GetType on $null fails as any method there does)
             let value = self.value_word(inner);
+            let value = if may_be_null(inner) { format!("(dotnet-target {value})") } else { value };
             return match lower {
                 "name" => Some(Ex::atom(format!("(type-name {value})"))),
                 "fullname" => Some(Ex::atom(format!("(type-name --full {value})"))),
@@ -335,6 +368,7 @@ impl Emitter {
         let name = self.var_name(&var.name);
         let made = match value {
             Value::Chain(chain) => match single_expr(chain) {
+                Some(Expr::StaticInvoke(ty, method, _)) if is_stopwatch(ty) && (method.eq_ignore_ascii_case("startnew") || method.eq_ignore_ascii_case("new")) => Some(Kind::Stopwatch),
                 Some(Expr::StaticInvoke(ty, method, args)) if method.eq_ignore_ascii_case("new") => kind_of_type(ty, args),
                 Some(Expr::StaticInvoke(ty, method, _)) if method.eq_ignore_ascii_case("create") => {
                     let short = short_type(ty);
@@ -485,10 +519,11 @@ impl Emitter {
         let words: Vec<String> = args.iter().map(|a| self.word(a)).collect();
         let first = words.first().cloned().unwrap_or_default();
         Some(match (&kind, lower, args.len()) {
-            (Kind::Queue, "dequeue", 0) => Ex::atom(format!("(var-shift {name})")),
-            (Kind::Queue, "peek", 0) => Ex::atom(format!("${name}[0]")),
-            (Kind::Stack, "pop", 0) => Ex::atom(format!("(var-pop {name})")),
-            (Kind::Stack, "peek", 0) => Ex::atom(format!("${name}[-1]")),
+            // (An empty queue's or stack's fails, as .NET's throws)
+            (Kind::Queue, "dequeue", 0) => Ex::atom(format!("(dotnet-call Queue.Dequeue 0 var-shift {name})")),
+            (Kind::Queue, "peek", 0) => Ex::atom(format!("(dotnet-list Peek-queue ${name})")),
+            (Kind::Stack, "pop", 0) => Ex::atom(format!("(dotnet-call Stack.Pop 0 var-pop {name})")),
+            (Kind::Stack, "peek", 0) => Ex::atom(format!("(dotnet-list Peek-stack ${name})")),
             (Kind::Set { ignore_case }, "add", 1) => Ex::atom(format!("(var-add-unique{} {name} {first})", if *ignore_case { " -i" } else { "" })),
             (Kind::Set { ignore_case }, "contains", 1) => {
                 let item = self.expr(&args[0]).wrapped();
@@ -558,6 +593,8 @@ impl Emitter {
                 root = next;
             }
             let then = self.changing_method(root, method, args)?;
+            // (The target checked once, before the first)
+            let then = then.split_once("; ").filter(|(c, _)| c.starts_with("dotnet-target --check ")).map_or(then.as_str(), |(_, rest)| rest).to_string();
             return Some(format!("{first}; {then}"));
         }
         let kind = self.kind_of(target);
@@ -568,17 +605,20 @@ impl Emitter {
         let path = self.target(target)?;
         let items = |s: &mut Self| args.iter().map(|a| s.expr(a).text).collect::<Vec<_>>();
         let set = self.var_set(target)?;
-        let text = self.changed(kind.as_ref(), &lower, args, &path, &set, items)?;
+        let text = self.changed(kind.as_ref(), &lower, args, &path, items)?;
         // (A variable, or its part, changed where it is, not as a new one of the function changing it: a .NET
         // collection is the same one in every scope, 2026-12-10: a list a function added to, made in a test file's
         // BeforeAll, was still empty after; and the same one for every variable, item and parameter holding it, so
         // `$c = $crates[$name]; $c.Licences.Add(...)` adds to the crate's list)
+        // (A method changing a collection that's $null fails, as PowerShell's does, rather than making one: checked where
+        // it could be, as any method's target is)
+        let check = if may_be_null(target) { format!("dotnet-target --check ${path}; ") } else { String::new() };
         for op in ["+=", "="] {
             if let Some(rest) = text.strip_prefix(&format!("let {path} {op} ")) {
-                return Some(format!("{set} {op} ({rest})"));
+                return Some(format!("{check}{set} {op} ({rest})"));
             }
         }
-        Some(text)
+        Some(format!("{check}{text}"))
     }
 
     /// `var-set` with a changing method's target: its variable and the keys and indexes of its part.
@@ -587,9 +627,8 @@ impl Emitter {
         Some(std::iter::once(format!("var-set {name}")).chain(keys).collect::<Vec<_>>().join(" "))
     }
 
-    /// The statement a changing method is, as a `let` of the variable (or its part) it changes; `set` is the
-    /// `var-set` that changes it in place.
-    fn changed(&mut self, kind: Option<&Kind>, lower: &str, args: &[Expr], path: &str, set: &str, items: impl Fn(&mut Self) -> Vec<String>) -> Option<String> {
+    /// The statement a changing method is, as a `let` of the variable (or its part) it changes.
+    fn changed(&mut self, kind: Option<&Kind>, lower: &str, args: &[Expr], path: &str, items: impl Fn(&mut Self) -> Vec<String>) -> Option<String> {
         Some(match (kind, lower, args.len()) {
             (Some(Kind::Set { ignore_case }), "add", 1) => {
                 let item = self.word(&args[0]);
@@ -609,42 +648,30 @@ impl Emitter {
             (Some(Kind::Builder), "appendline", 0) => format!("let {path} += \"\\n\""),
             (Some(Kind::Builder), "appendline", 1) => format!("let {path} += (str {}) + \"\\n\"", self.expr(&args[0]).wrapped()),
             (Some(Kind::Builder), "clear", 0) => format!("let {path} = \"\""),
-            (Some(Kind::Builder), "insert", 2) => {
-                let at = self.expr(&args[0]).wrapped();
-                let text = self.expr(&args[1]).wrapped();
-                format!("let {path} = (${path} | substr 0 {at}) + (str {text}) + (${path} | substr {at})")
-            }
+            // (Past its end fails as .NET's StringBuilder throws)
+            (Some(Kind::Builder), "insert", 2) => format!("let {path} = (dotnet-string Insert-builder ${path} {} {})", self.expr(&args[0]).arg(), self.expr(&args[1]).arg()),
+            // (A key it has fails, as .NET's Add throws: a generic dictionary's message, else a hashtable's)
             (Some(Kind::Dict { .. }), "add", 2) | (None, "add", 2) => {
-                let key = self.expr(&args[0]).text;
-                let value = self.expr(&args[1]).text;
-                format!("let {path}[{key}] = {value}")
+                let key = self.expr(&args[0]).arg();
+                let value = self.expr(&args[1]).arg();
+                let method = if matches!(kind, Some(Kind::Dict { generic: true })) { "Add-dictionary" } else { "Add-hashtable" };
+                format!("dotnet-list {method} ${path} {key} {value}")
             }
             (Some(Kind::Dict { .. }), "clear", 0) => format!("let {path} = {{}}"),
             (_, "add" | "enqueue" | "push", 1) => format!("let {path} += [{}]", items(self)[0]),
             (_, "addrange", 1) => format!("let {path} += ({} | list)", self.expr(&args[0]).wrapped()),
             // (On a variable of a kind the translation doesn't know, picked as it runs: text's Insert gives the new
             // text and changes nothing, where a list's puts the item in)
-            (None, "insert", 2) => {
-                let at = self.expr(&args[0]).wrapped();
-                let item = self.expr(&args[1]).wrapped();
-                let list = format!("(${path} | first {at} --keep-nulls | list) + [{item}] + (${path} | skip {at} --keep-nulls | list)");
-                let set = format!("{set} = ({list})");
-                format!("if (is-type ${path} \"string\") {{ (${path} | substr 0 {at}) + (str {item}) + (${path} | substr {at}) }} else {{ {set} }}")
-            }
-            (_, "insert", 2) => {
-                let at = self.expr(&args[0]).wrapped();
-                let item = self.expr(&args[1]).text;
-                format!("let {path} = (${path} | first {at} --keep-nulls | list) + [{item}] + (${path} | skip {at} --keep-nulls | list)")
-            }
+            // (On a variable of a kind the translation doesn't know, picked as it runs: text's Insert gives the new
+            // text, a .NET list's puts the item in where it is, and an array's fails, as its size is fixed)
+            (None, "insert", 2) => format!("dotnet-string Insert ${path} {} {}", self.expr(&args[0]).arg(), self.expr(&args[1]).arg()),
+            (_, "insert", 2) => format!("dotnet-list Insert ${path} {} {}", self.expr(&args[0]).arg(), self.expr(&args[1]).arg()),
             (Some(Kind::List { .. } | Kind::Queue | Kind::Stack | Kind::Set { .. }), "clear", 0) => format!("let {path} = []"),
             (Some(Kind::List { .. }), "sort", 0) => format!("let {path} = (${path} | sort --keep-nulls | list)"),
             (Some(Kind::List { .. }), "reverse", 0) => format!("let {path} = (${path} | reverse | list)"),
-            (Some(Kind::List { .. }), "removeat", 1) => {
-                let at = self.expr(&args[0]).wrapped();
-                format!("let {path} = (${path} | first {at} --keep-nulls | list) + (${path} | skip ({at} + 1) --keep-nulls | list)")
-            }
-            (Some(Kind::Queue), "dequeue", 0) => format!("var-shift {path} | ignore"),
-            (Some(Kind::Stack), "pop", 0) => format!("var-pop {path} | ignore"),
+            (Some(Kind::List { .. }), "removeat", 1) => format!("dotnet-list RemoveAt ${path} {}", self.expr(&args[0]).arg()),
+            (Some(Kind::Queue), "dequeue", 0) => format!("dotnet-call Queue.Dequeue 0 var-shift {path} | ignore"),
+            (Some(Kind::Stack), "pop", 0) => format!("dotnet-call Stack.Pop 0 var-pop {path} | ignore"),
             _ => return None,
         })
     }
@@ -1414,14 +1441,16 @@ impl Emitter {
             ("regex", "match" | "matches", 2 | 3) => {
                 let all = if method == "matches" { " -a" } else { "" };
                 let i = if ignores_case(args.get(2)) { " -i" } else { "" };
-                Ex::atom(format!("(regex-match{all}{i} {} {})", w(1), w(0)))
+                // (A pattern .NET can't read fails as its Match throws)
+                let name = if method == "matches" { "Matches" } else { "Match" };
+                Ex::atom(format!("(dotnet-call Regex.{name} {} regex-match{all}{i} {} {})", args.len(), w(1), w(0)))
             }
             ("regex", "ismatch", 3) => {
                 let text = self.expr(&args[0]).wrapped();
                 let pattern = if ignores_case(args.get(2)) { format!("(\"(?i)\" + {})", self.expr(&args[1]).wrapped()) } else { w(1) };
                 Ex::op(format!("{text} =~ {pattern}"))
             }
-            ("regex", "split", 2) => Ex::atom(format!("({} | split -r {} | list)", self.expr(&args[0]).wrapped(), w(1))),
+            ("regex", "split", 2) => Ex::atom(format!("({} | dotnet-call Regex.Split 2 split -r {} | list)", self.expr(&args[0]).wrapped(), w(1))),
             ("networkinterface", "getallnetworkinterfaces", 0) => Ex::atom("(net-interfaces | list)"),
             // (A wildcard's special characters, ` * ? [ ], each escaped with a backtick, and back; a backtick before
             // anything else stays, as PowerShell's Unescape leaves it)
@@ -1429,10 +1458,14 @@ impl Emitter {
             ("wildcardpattern", "unescape", 1) => Ex::atom(format!("({})", unescaped_wildcard(&self.expr(&args[0]).wrapped()))),
             ("wildcardpattern", "containswildcardcharacters", 1) => Ex::op(format!("(str {}) =~ '(?:^|[^`])(?:``)*[*?\\[\\]]'", self.expr(&args[0]).wrapped())),
             ("regex", "unescape", 1) => Ex::atom(format!("({} | replace -r '\\\\(.)' '$1')", self.expr(&args[0]).wrapped())),
-            ("regex", "new", 1 | 2) => Ex::atom(if ignores_case(args.get(1)) { format!("(\"(?i)\" + {})", self.expr(&args[0]).wrapped()) } else { self.expr(&args[0]).wrapped() }),
+            // (A pattern .NET can't read fails as its constructor throws)
+            ("regex", "new", n @ (1 | 2)) => {
+                let pattern = if ignores_case(args.get(1)) { format!("(\"(?i)\" + {})", self.expr(&args[0]).wrapped()) } else { self.expr(&args[0]).wrapped() };
+                Ex::atom(format!("(dotnet-call Regex..ctor {n} str {pattern})"))
+            }
             ("guid", "newguid", 0) => Ex::atom("(guid)"),
             ("tcplistener", "new", 2) => Ex::atom(format!("{{Address: {}, Port: {}, LocalEndpoint: null}}", self.expr(&args[0]).text, self.expr(&args[1]).text)),
-            ("file", "openread", 1) => Ex::atom(format!("{{Stream: (full-path {})}}", w(0))),
+            ("file", "openread", 1) => Ex::atom(format!("{{Stream: (dotnet-call File.OpenRead 1 full-path {})}}", w(0))),
             ("processstartinfo", "new", 0..=2) => {
                 let file = args.first().map(|a| self.expr(a).text).unwrap_or_else(|| "\"\"".into());
                 let line = args.get(1).map(|a| self.expr(a).text).unwrap_or_else(|| "\"\"".into());
@@ -1444,15 +1477,15 @@ impl Emitter {
                 let var = self.var_name(&var);
                 Ex::atom(format!("{{ run ${var}{redirects} }}"))
             }
-            ("scriptblock", "create", 1) => Ex::atom(format!("(ps-block {})", w(0))),
+            ("scriptblock", "create", 1) => Ex::atom(format!("(dotnet-call ScriptBlock.Create 1 ps-block {})", w(0))),
             ("utf8encoding" | "asciiencoding" | "unicodeencoding" | "utf32encoding", "new", _) => Ex::atom(quote(short.trim_end_matches("encoding"))),
             ("hmacsha256" | "hmacsha512" | "hmacsha384" | "hmacsha1" | "hmacmd5", "new", 0 | 1) => Ex::atom(format!("{{Key: {}}}", if args.is_empty() { "[]".into() } else { self.expr(&args[0]).text })),
             ("windowsidentity", "getcurrent", 0) => Ex::atom("{Name: (if $os == \"windows\" { $env.USERNAME } else { $env.USER })}"),
-            ("guid", "parse", 1) => Ex::atom(format!("(str {})", w(0))),
+            ("guid", "parse", 1) => Ex::atom(format!("(dotnet-call Guid.Parse 1 str {})", w(0))),
             ("path", "gettempfilename", 0) => Ex::atom("(tempfile)"),
             ("path", "getrandomfilename", 0) => Ex::atom("((guid --format N | substr 0 8) + \".\" + (guid --format N | substr 0 3))"),
             ("path", "getrelativepath", 2) => Ex::atom(format!("(relative-path {} {})", w(0), w(1))),
-            ("path", "getfullpath", 1) => Ex::atom(format!("(full-path {})", w(0))),
+            ("path", "getfullpath", 1) => Ex::atom(format!("(dotnet-call Path.GetFullPath 1 full-path {})", w(0))),
             // (A whole path stays itself, as GetFullPath(path, basePath) keeps it)
             ("path", "getfullpath", 2) => Ex::atom(format!("(full-path --from {} {})", w(1), w(0))),
             ("path", "ispathrooted", 1) => Ex::atom(format!("(full-path --is-rooted {})", w(0))),
@@ -1465,14 +1498,15 @@ impl Emitter {
             ("path", "hasextension", 1) => Ex::op(format!("(basename --ext {}) != \"\"", w(0))),
             ("path", "getpathroot", 1) => Ex::atom(format!("(full-path --root {})", w(0))),
             ("path", "getinvalidfilenamechars" | "getinvalidpathchars", 0) => Ex::atom("[\"<\", \">\", \":\", '\"', \"/\", \"\\\\\", \"|\", \"?\", \"*\"]"),
-            ("file", "readlines", 1 | 2) => Ex::atom(format!("(cat --lines {})", w(0))),
-            ("file", "readallbytes", 1) => Ex::atom(format!("(cat --bytes {})", w(0))),
-            ("file", "writeallbytes", 2) => Ex::atom(format!("(save --bytes {} {})", w(0), w(1))),
-            ("file", "appendalllines", 2 | 3) => Ex::atom(format!("(save -a {} {})", w(0), w(1))),
-            ("file", "delete", 1) => Ex::atom(format!("(rm -f {})", w(0))),
+            ("file", "readlines", n @ (1 | 2)) => Ex::atom(format!("(dotnet-call File.ReadLines {n} cat --lines {})", w(0))),
+            ("file", "readallbytes", 1) => Ex::atom(format!("(dotnet-call File.ReadAllBytes 1 cat --bytes {})", w(0))),
+            ("file", "writeallbytes", 2) => Ex::atom(format!("(dotnet-call File.WriteAllBytes 2 save --bytes {} {})", w(0), w(1))),
+            ("file", "appendalllines", n @ (2 | 3)) => Ex::atom(format!("(dotnet-call File.AppendAllLines {n} save -a {} {})", w(0), w(1))),
+            ("file", "delete", 1) => Ex::atom(format!("(dotnet-call File.Delete 1 rm -f {})", w(0))),
             // (File.Copy and File.Move keep a file already there, failing, unless told to overwrite it)
             ("file", "copy" | "move", 2 | 3) => {
-                let command = if method == "copy" { "cp" } else { "mv" };
+                let command = if method == "copy" { "dotnet-call File.Copy {n} cp" } else { "dotnet-call File.Move {n} mv" };
+                let command = command.replace("{n}", &args.len().to_string());
                 let (from, to) = (w(0), w(1));
                 if args.len() == 2 {
                     Ex::atom(format!("({command} -n {from} {to})"))
@@ -1482,18 +1516,18 @@ impl Emitter {
                 }
             }
             ("file", "getlastwritetime", 1) => Ex::atom(format!("(stat {}).modified", w(0))),
-            ("directory", "getfiles", 1) => Ex::atom(format!("(ls --files {} | get path)", w(0))),
-            ("directory", "getfiles", 2) => Ex::atom(format!("(ls --files --filter {} {} | get path)", w(1), w(0))),
-            ("directory", "getdirectories", 1) => Ex::atom(format!("(ls --dirs {} | get path)", w(0))),
-            ("directory", "delete", 1) => Ex::atom(format!("(rm {})", w(0))),
+            ("directory", "getfiles", 1) => Ex::atom(format!("(dotnet-call Directory.GetFiles 1 ls --files {} | get path)", w(0))),
+            ("directory", "getfiles", 2) => Ex::atom(format!("(dotnet-call Directory.GetFiles 2 ls --files {} --filter {} | get path)", w(0), w(1))),
+            ("directory", "getdirectories", 1) => Ex::atom(format!("(dotnet-call Directory.GetDirectories 1 ls --dirs {} | get path)", w(0))),
+            ("directory", "delete", 1) => Ex::atom(format!("(dotnet-call Directory.Delete 1 rm {})", w(0))),
             // (Its contents too only when the second argument says so, 2026-12-10: $false deleted them as well)
             ("directory", "delete", 2) => match self.switch_value(&args[1]) {
-                Some(true) => Ex::atom(format!("(rm -r {})", w(0))),
-                Some(false) => Ex::atom(format!("(rm {})", w(0))),
-                None => Ex::atom(format!("(if (bool {}) {{ rm -r {} }} else {{ rm {} }})", self.expr(&args[1]).wrapped(), w(0), w(0))),
+                Some(true) => Ex::atom(format!("(dotnet-call Directory.Delete 2 rm -r {})", w(0))),
+                Some(false) => Ex::atom(format!("(dotnet-call Directory.Delete 2 rm {})", w(0))),
+                None => Ex::atom(format!("(if (bool {}) {{ dotnet-call Directory.Delete 2 rm -r {} }} else {{ dotnet-call Directory.Delete 2 rm {} }})", self.expr(&args[1]).wrapped(), w(0), w(0))),
             },
             ("directory", "getcurrentdirectory", 0) => Ex::atom("(pwd)"),
-            ("directory", "setcurrentdirectory", 1) => Ex::atom(format!("(cd {})", w(0))),
+            ("directory", "setcurrentdirectory", 1) => Ex::atom(format!("(dotnet-call Directory.SetCurrentDirectory 1 cd {})", w(0))),
             // (A folder's value, as .NET's DirectoryInfo, whose FullName is its path, 2026-12-10: its .FullName was null)
             ("directory", "createtempsubdirectory", 0 | 1) => Ex::atom(format!("(stat (tempdir --new{}))", if args.is_empty() { String::new() } else { format!(" {}", w(0)) })),
             ("environment", "getfolderpath", 1) => {
@@ -1501,7 +1535,7 @@ impl Emitter {
                     Expr::Static(_, name) => quote(name),
                     other => self.word(other),
                 };
-                Ex::atom(format!("(special-folder {folder})"))
+                Ex::atom(format!("(dotnet-call Environment.GetFolderPath 1 special-folder {folder})"))
             }
             ("environment", "getenvironmentvariable", 2) => Ex::atom(format!("(env-var --target {} {})", w(1), w(0))),
             ("environment", "setenvironmentvariable", 2 | 3) => {
@@ -1510,10 +1544,15 @@ impl Emitter {
             }
             ("environment", "getcommandlineargs", 0) => Ex::atom("$args"),
             ("convert", "tobase64string", 1) => Ex::atom(format!("(base64 {})", w(0))),
-            ("convert", "frombase64string", 1) => Ex::atom(format!("(base64 -d --bytes {})", w(0))),
+            ("convert", "frombase64string", 1) => Ex::atom(format!("(dotnet-call Convert.FromBase64String 1 base64 -d --bytes {})", w(0))),
             ("convert", "tohexstring", 1) => Ex::atom(format!("({} | each {{ format \"{{0:X2}}\" $it }} | join \"\")", self.expr(&args[0]).wrapped())),
             // (A number out of the type's range is refused, as .NET's OverflowException)
-            ("convert", "toint32" | "toint64" | "toint16", 1) => Ex::atom(super::whole_cast(super::whole_type(method.trim_start_matches("to")).flatten(), &w(0))),
+            // (Text that isn't a whole number, or one too large, fails as .NET's Convert throws)
+            ("convert", "toint32" | "toint64" | "toint16", 1) => {
+                let cast = super::whole_cast(super::whole_type(method.trim_start_matches("to")).flatten(), &w(0));
+                let name = match method { "toint16" => "ToInt16", "toint32" => "ToInt32", _ => "ToInt64" };
+                Ex::atom(format!("(dotnet-call Convert.{name} 1 {}", cast.trim_start_matches('(')))
+            }
             // (From base 16 as 0x text, the top bit of 8 digits making it negative as in .NET; base 10 as it is;
             // others aren't translated)
             ("convert", "toint32", 2) if literal_text(&args[1]).as_deref() == Some("16") => {
@@ -1524,9 +1563,9 @@ impl Emitter {
                 Some("10") => Ex::atom(super::whole_cast(super::whole_type(method.trim_start_matches("to")).flatten(), &w(0))),
                 _ => return None,
             },
-            ("convert", "todouble", 1) => Ex::atom(format!("(float {})", w(0))),
+            ("convert", "todouble", 1) => Ex::atom(format!("(dotnet-call Convert.ToDouble 1 float {})", w(0))),
             ("convert", "tostring", 1) => Ex::atom(format!("(str {})", w(0))),
-            ("convert", "toboolean", 1) => Ex::atom(format!("(bool {})", w(0))),
+            ("convert", "toboolean", 1) => Ex::atom(format!("(dotnet-call Convert.ToBoolean 1 bool {})", w(0))),
             ("bitconverter", "getbytes", 1) => {
                 // (A whole number's 8 bytes, or 4 for an [int], least first as .NET's on these computers)
                 let size = match &args[0] {
@@ -1540,7 +1579,10 @@ impl Emitter {
                 let size = if method.ends_with("32") { 4 } else { 8 };
                 let number = format!("(bytes -d --int{} ({} | skip {at} --keep-nulls | list))", size * 8, self.expr(&args[0]).wrapped());
                 // (Unsigned: the same bits read as a number that isn't negative)
-                Ex::atom(if method == "touint32" { format!("(({number} + 4294967296) % 4294967296)") } else { number })
+                let number = if method == "touint32" { format!("(({number} + 4294967296) % 4294967296)") } else { number };
+                // (Too few bytes from the start fail as .NET's throws: checked first)
+                let name = match method { "toint32" => "ToInt32", "toint64" => "ToInt64", _ => "ToUInt32" };
+                Ex::atom(format!("(dotnet-check BitConverter.{name} {} {} {at}; {number})", args.len(), w(0)))
             }
             ("bitconverter", "tostring", 1) => Ex::atom(format!("({} | each {{ format \"{{0:X2}}\" $it }} | join \"-\")", self.expr(&args[0]).wrapped())),
             ("timespan", "fromseconds" | "fromminutes" | "fromhours" | "fromdays" | "frommilliseconds", 1) => {
@@ -1548,15 +1590,18 @@ impl Emitter {
                 let unit = if unit == "milliseconds" { "ms" } else { unit };
                 Ex::atom(format!("(span --{unit} {})", w(0)))
             }
-            ("timespan", "parse", 1) => Ex::atom(format!("(span {})", w(0))),
-            ("datetime", "parse" | "parseexact", _) => Ex::atom(format!("(date --parse {})", w(0))),
-            ("datetime", "daysinmonth", 2) => Ex::atom(format!("(date-add --days -1 (date-add --months 1 (date --parse ((str {}) + \"-\" + (format \"{{0:D2}}\" {}) + \"-01\")))).day", w(0), w(1))),
+            ("timespan", "parse", 1) => Ex::atom(format!("(dotnet-call TimeSpan.Parse 1 span {})", w(0))),
+            ("datetime", "parse", n) => Ex::atom(format!("(dotnet-call DateTime.Parse {n} date --parse {})", w(0))),
+            ("datetime", "parseexact", n) => Ex::atom(format!("(dotnet-call DateTime.ParseExact {n} date --parse {})", w(0))),
+            // (A month or year out of range fails as .NET's throws: checked first)
+            ("datetime", "daysinmonth", 2) => Ex::atom(format!("(dotnet-check DateTime.DaysInMonth 2 {} {}; date-add --days -1 (date-add --months 1 (date --parse ((str {}) + \"-\" + (format \"{{0:D2}}\" {}) + \"-01\")))).day", w(0), w(1), w(0), w(1))),
             ("datetimeoffset", "fromunixtimeseconds", 1) => Ex::atom(format!("(date -u --unix {})", w(0))),
             ("process", "getcurrentprocess", 0) => Ex::atom("(ps --id $pid)"),
-            ("process", "getprocessbyid", 1) => Ex::atom(format!("(ps --id {})", w(0))),
+            ("process", "getprocessbyid", 1) => Ex::atom(format!("(dotnet-call Process.GetProcessById 1 ps --id {})", w(0))),
             ("process", "getprocessesbyname", 1) => Ex::atom(format!("(ps --name {} 2> /dev/null | list)", w(0))),
             ("process", "getprocesses", 0) => Ex::atom("(ps | list)"),
-            ("process", "start", 1 | 2) => Ex::atom(format!("(start --passthru {}{})", w(0), if args.len() == 2 { format!(" --args {}", w(1)) } else { String::new() })),
+            // (.NET's Process.Start doesn't use the shell: never the computer's opener, a name that isn't a program fails)
+            ("process", "start", n @ (1 | 2)) => Ex::atom(format!("(dotnet-call Process.Start {n} start --no-shell --passthru {}{})", w(0), if args.len() == 2 { format!(" --args {}", w(1)) } else { String::new() })),
             ("sha256" | "sha512" | "sha384" | "sha1" | "md5", "hashdata", 1) => Ex::atom(format!("(hash --bytes -a {short} {})", w(0))),
             ("sha256" | "sha512" | "sha384" | "sha1" | "md5", "create", 0) => Ex::atom(quote(&short)),
             ("array", "indexof", 2) => Ex::atom(format!("(index-of {} {})", w(1), w(0))),
@@ -1574,7 +1619,7 @@ impl Emitter {
             ("math", "sqrt" | "truncate" | "log" | "log10" | "exp", 1) => Ex::atom(format!("(math {method} {})", w(0))),
             ("math", "sign", 1) => Ex::atom(format!("(math sign {})", w(0))),
             ("math", "clamp", 3) => Ex::atom(format!("(math min (math max {} {}) {})", w(0), w(1), w(2))),
-            ("string", "format", _) if !args.is_empty() => Ex::atom(format!("(format {})", words.join(" "))),
+            ("string", "format", n) if !args.is_empty() => Ex::atom(format!("(dotnet-call String.Format {n} format {})", words.join(" "))),
             ("string", "concat", _) => Ex::atom(format!("([{}] | join \"\")", args.iter().map(|a| self.expr(a).text).collect::<Vec<_>>().join(", "))),
             ("string", "new", 2) => Ex::atom(format!("({} * {})", self.expr(&args[0]).wrapped(), self.expr(&args[1]).wrapped())),
             ("string", "compare", 2 | 3) => {
@@ -1601,7 +1646,7 @@ impl Emitter {
             ("console", "writeline", 0 | 1) => Ex::atom(format!("(print {})", w(0))),
             ("console", "write", 1) => Ex::atom(format!("(print -n {})", w(0))),
             ("console", "readline", 0) => Ex::atom("(read-line)"),
-            ("threading.thread" | "thread", "sleep", 1) => Ex::atom(format!("(sleep ({} / 1000))", self.expr(&args[0]).wrapped())),
+            ("threading.thread" | "thread", "sleep", 1) => Ex::atom(format!("(dotnet-check Thread.Sleep 1 {}; sleep ({} / 1000))", w(0), self.expr(&args[0]).wrapped())),
             _ => {
                 let kind = kind_of_type(ty, args);
                 if method == "new" {
@@ -1616,7 +1661,7 @@ impl Emitter {
                             None => Ex::atom("\"\""),
                         },
                         Kind::Dict { .. } => Ex::atom("{}"),
-                        Kind::Regex { .. } | Kind::Hasher(_) | Kind::Ref | Kind::Listener | Kind::ComShell | Kind::Shortcut | Kind::Date | Kind::Job | Kind::StartInfo => return None,
+                        Kind::Regex { .. } | Kind::Hasher(_) | Kind::Ref | Kind::Listener | Kind::ComShell | Kind::Shortcut | Kind::Date | Kind::Job | Kind::StartInfo | Kind::Stopwatch => return None,
                     });
                 }
                 return None;
@@ -1650,17 +1695,10 @@ impl Emitter {
             ("waitforexit", 1) => Ex::atom(format!("(wait-pid --timeout ({} / 1000) {base} 2> /dev/null; $? == 0)", w(0))),
             ("refresh" | "dispose" | "close" | "flush", 0) => Ex::atom("null"),
             ("lastindexof", 1) => Ex::atom(format!("({base} | index-of --last {})", w(0))),
-            ("indexof", 2) => Ex::atom(format!("({base} | index-of --from {} {})", w(1), w(0))),
+            // (Text's methods from a start, failing as .NET's throw)
+            ("indexof", 2 | 3) | ("lastindexof", 2) => Ex::atom(format!("(dotnet-string {} {} {})", method_name(lower), super::as_arg(base), words.join(" "))),
             ("isnullorempty", 0) => Ex::op(format!("(str {base}) == \"\"")),
-            ("remove", 1) => Ex::atom(format!("({base} | substr 0 {})", w(0))),
-            ("remove", 2) => {
-                let (at, count) = (self.expr(&args[0]).wrapped(), self.expr(&args[1]).wrapped());
-                Ex::op(format!("({base} | substr 0 {at}) + ({base} | substr ({at} + {count}))"))
-            }
-            ("insert", 2) => {
-                let at = self.expr(&args[0]).wrapped();
-                Ex::op(format!("({base} | substr 0 {at}) + (str {}) + ({base} | substr {at})", self.expr(&args[1]).wrapped()))
-            }
+            ("remove", 1 | 2) | ("insert", 2) => Ex::atom(format!("(dotnet-string {} {} {})", method_name(lower), super::as_arg(base), words.join(" "))),
             ("compareto", 1) => {
                 let other = self.expr(&args[0]).wrapped();
                 // (Ordered as .NET's culture orders text, small letters before capitals, as `<` orders text in a translated script)

@@ -86,7 +86,21 @@ pub fn match_lines(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         if !args.has("case-sensitive") {
             text = format!("(?i){text}");
         }
-        regexes.push(super::regex_as(pattern, &text).map_err(|e| Flow::Fail(format!("match-lines: {e}")))?);
+        match super::regex_as(pattern, &text) {
+            Ok(regex) => regexes.push(regex),
+            // (Select-String's pattern .NET can't read ends its statement, as the cmdlet's error does: said, and the
+            // script goes on, unless a try or a stop at errors takes it)
+            Err(e) if crate::value::powershell_text() => {
+                let message = format!("The string {pattern} is not a valid regular expression: {e}");
+                if shell.stops_at_errors() {
+                    return Err(Flow::Error(message));
+                }
+                shell.write_err(&message);
+                shell.status = 1;
+                return Ok(());
+            }
+            Err(e) => return Err(Flow::Fail(format!("match-lines: {e}"))),
+        }
     }
     // (Lines from files named by --path, or the input's or arguments' text, a value's each line)
     let mut sources: Vec<(String, Vec<String>)> = Vec::new();
@@ -100,7 +114,7 @@ pub fn match_lines(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                         // (The paths found are written from the shell's folder, so they're read from there too)
                         crate::glob::expand(&text, &shell.cwd).iter().map(|found| shell.path(found)).collect()
                     } else {
-                        vec![path_of(shell, other)]
+                        vec![path_of(shell, other)?]
                     }
                 }
             };
@@ -282,12 +296,12 @@ pub fn hash(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         // (A stream from [IO.File]::OpenRead is its file)
         let value = match value.field("Stream") {
             Some(path) if matches!(value, Value::Map(_)) => Value::File(std::rc::Rc::new(
-                crate::value::FileInfo::read(&path_of(shell, &path), path.to_text()).map_err(|e| Flow::Fail(format!("hash: {e}")))?,
+                crate::value::FileInfo::read(&path_of(shell, &path)?, path.to_text()).map_err(|e| Flow::Fail(format!("hash: {e}")))?,
             )),
             _ => value,
         };
         let (data, path) = if args.has("file") || matches!(value, Value::File(_)) {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             let data = std::fs::read(&path).map_err(|e| Flow::Fail(format!("hash: {}: {e}", path.display())))?;
             (data, Some(crate::value::path_text(&path)))
         } else {
@@ -528,7 +542,10 @@ pub fn date(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             let system = shell.system.clone();
             match crate::clock::parse(&value.to_text(), move |s| system.local_offset(s)) {
                 Some(d) => d,
-                None => return super::failed_conversion("date", format!("'{}' isn't a date it can read", value.to_text())),
+                None => {
+                    let reason = super::dotnet::date_failure(&value.to_text());
+                    return super::failed_cast("date", &value, "System.DateTime", &reason, format!("'{}' isn't a date it can read", value.to_text()));
+                }
             }
         }
         None => shell.now(),
@@ -666,6 +683,9 @@ pub fn is_type(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         "io.directoryinfo" => matches!(value, Value::File(f) if f.kind == crate::value::FileKind::Dir),
         "io.filesysteminfo" => matches!(value, Value::File(_)),
         "object" => !matches!(value, Value::Null),
+        // (A stream's records, which a merged stream (`*>&1`) gives in PowerShell, come as their text here: no value
+        // is one)
+        "management.automation.errorrecord" | "management.automation.remoteexception" | "management.automation.warningrecord" | "management.automation.informationrecord" | "management.automation.verboserecord" | "management.automation.debugrecord" => false,
         other => return failed("is-type", format!("no type '{other}' it knows")),
     };
     shell.emit(out, Value::Bool(found));
@@ -813,7 +833,17 @@ pub fn version(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             Value::Version(v) => v.clone(),
             other => match crate::value::parse_version(&other.to_text()) {
                 Some(v) => v,
-                None => return super::failed_conversion("version", format!("'{}' isn't a version", other.to_text())),
+                None => {
+                    // (.NET's reason: too few or many parts, else the part that isn't a number)
+                    let text = other.to_text();
+                    let parts: Vec<&str> = text.trim().split('.').collect();
+                    let reason = match parts.iter().find(|p| p.parse::<u32>().is_err()) {
+                        _ if !(2..=4).contains(&parts.len()) => "Version string portion was too short or too long. (Parameter 'input')".to_string(),
+                        Some(bad) => format!("The input string '{bad}' was not in a correct format."),
+                        None => "Version string portion was too short or too long. (Parameter 'input')".to_string(),
+                    };
+                    return super::failed_cast("version", other, "System.Version", &reason, format!("'{text}' isn't a version"));
+                }
             },
         };
         shell.emit(out, Value::Version(numbers));

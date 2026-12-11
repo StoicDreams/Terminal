@@ -75,8 +75,8 @@ fn every_command_says_how_to_use_it_with_help() {
 fn every_command_with_flags_fails_at_one_it_doesnt_know() {
     let with_flags = [
         "basename", "base64", "bytes", "cat", "clip", "contains", "cp", "date", "date-add", "date-set", "each", "env-var", "eprint", "exists", "fetch",
-        "from-csv", "full-path", "group", "guid", "hash", "index-of", "kill", "like", "link", "ls", "match-lines", "measure", "max", "min", "mkdir", "mv",
-        "pick", "ports", "print", "proc-affinity", "proc-output", "ps", "ps-modules", "random", "range", "read-line", "regex-match", "registry", "replace",
+        "dirname", "from-csv", "full-path", "group", "guid", "hash", "index-of", "join-path", "kill", "like", "link", "ls", "match-lines", "measure", "max", "min", "mkdir", "mv",
+        "out-string", "pick", "ports", "print", "proc-affinity", "proc-output", "ps", "ps-modules", "random", "range", "read-line", "regex-match", "registry", "replace",
         "rm", "save", "sort", "span", "split", "start", "starts-with", "ends-with", "sum", "tempdir", "tempfile", "to-csv", "to-json", "touch", "transcript",
         "type-name", "var-add-unique", "var-remove", "wait-pid", "win-events",
     ];
@@ -89,7 +89,7 @@ fn every_command_with_flags_fails_at_one_it_doesnt_know() {
 #[test]
 fn commands_are_found_by_name() {
     assert!(find("ls").is_some());
-    assert_eq!(usage("pwd").unwrap(), "pwd\n  The folder\n");
+    assert_eq!(usage("pwd").unwrap(), "pwd [--ps]\n  The folder (--ps as PowerShell's PathInfo, its Path shown as a table)\n");
     assert!(usage("nothing").is_none());
 }
 

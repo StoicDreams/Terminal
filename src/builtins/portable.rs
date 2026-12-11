@@ -102,7 +102,7 @@ pub fn tee(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let rest = args.take_rest();
     let items: Vec<Value> = call.input.unwrap_or_default();
     if let Some(file) = rest.first() {
-        let path = path_of(shell, file);
+        let path = path_of(shell, file)?;
         let text = values_text(&items);
         let written = if args.has("append") { super::fs::append(&path, text.as_bytes()) } else { super::fs::write_whole(&path, text.as_bytes()) };
         written.or_else(|e| failed("tee", format!("{}: {e}", file.to_text())))?;
@@ -411,7 +411,7 @@ pub fn test_json(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut bad = None;
     for value in subjects(call.input, args.take_rest()) {
         let text = if args.has("path") {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(_) => {
@@ -459,7 +459,7 @@ pub fn uptime(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 pub fn truncate(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     let mut missing = None;
     for value in call.args.into_iter().flat_map(Value::into_items) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         if path.is_dir() {
             missing = Some(format!("Unable to clear content of '{}' because it is a folder.", crate::value::path_text(&path)));
             continue;
@@ -485,7 +485,7 @@ pub fn unblock(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
         return failed("unblock", "The cmdlet does not support Linux.");
     }
     for value in call.args.into_iter().flat_map(Value::into_items) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         if !path.exists() {
             return failed("unblock", format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(&path)));
         }
@@ -694,14 +694,14 @@ pub fn ps_alias(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                     text.push_str(&format!("\"{name}\",\"{definition}\",\"\",\"{options}\"\n"));
                 }
             }
-            let path = path_of(shell, &file);
+            let path = path_of(shell, &file)?;
             // (In UTF-16, as PowerShell writes it; added to a file with no second byte order mark)
             let written = if args.has("append") && path.exists() { super::fs::append(&path, &utf16_file(&text, false)) } else { super::fs::write_whole(&path, &utf16_file(&text, true)) };
             written.or_else(|e| failed("ps-alias", format!("{}: {e}", file.to_text())))
         }
         "import" => {
             let Some(file) = rest.next() else { return failed("ps-alias", "import needs a file") };
-            let path = path_of(shell, &file);
+            let path = path_of(shell, &file)?;
             let bytes = std::fs::read(&path).or_else(|_| failed("ps-alias", format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(&path))))?;
             for line in read_text_file(&bytes).lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 let fields: Vec<String> = line.split(',').map(|f| f.trim().trim_matches('"').to_string()).collect();
@@ -717,8 +717,43 @@ pub fn ps_alias(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
 }
 
-/// `ps-host`: PowerShell's host, as Get-Host gives it: the console's, its window's size the terminal's.
-pub fn ps_host(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
+thread_local! {
+    /// The window's title a script set, as `$Host.UI.RawUI.WindowTitle` gives it back
+    static WINDOW_TITLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `ps-host [--title text] [--read-key]`: PowerShell's host, as Get-Host and `$Host` give it: the console's, its
+/// window's size the terminal's; --title sets its window's
+/// title (written to the terminal when the output is one, as `$Host.UI.RawUI.WindowTitle = ` does), --read-key waits
+/// for a key and gives it, as `$Host.UI.RawUI.ReadKey()` does, failing as it does with no terminal to read.
+pub fn ps_host(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("ps-host", call.args, &call.bare, &["title=", "read-key"])?;
+    if let Some(title) = args.text("title") {
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() && matches!(shell.stdout, crate::shell::Term::Process) {
+            shell.write_out(&format!("\x1b]0;{}\x07", title.replace(['\x07', '\x1b'], "")));
+        }
+        WINDOW_TITLE.with(|t| *t.borrow_mut() = Some(title));
+        return Ok(());
+    }
+    if args.has("read-key") {
+        use std::io::{IsTerminal, Read};
+        if !shell.stdin || !std::io::stdin().is_terminal() {
+            return Err(Flow::Error("Exception calling \"ReadKey\" with \"1\" argument(s): \"Cannot read keys when either application does not have a console or when console input has been redirected. Try Console.Read.\"".into()));
+        }
+        let raw = crate::term::raw();
+        let mut byte = [0u8; 1];
+        let read = std::io::stdin().read(&mut byte);
+        drop(raw);
+        let c = if matches!(read, Ok(1)) { byte[0] as char } else { '\0' };
+        let mut key = Map::new();
+        key.insert("VirtualKeyCode", Value::Int(c.to_ascii_uppercase() as i64));
+        key.insert("Character", Value::Str(c.to_string()));
+        key.insert("ControlKeyState", Value::from("0"));
+        key.insert("KeyDown", Value::Bool(true));
+        shell.emit(out, Value::map(key));
+        return Ok(());
+    }
     static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let instance = INSTANCE.get_or_init(|| {
         let mut bytes = [0u8; 16];
@@ -744,7 +779,7 @@ pub fn ps_host(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
     raw.insert("BufferSize", size(width, 9001));
     raw.insert("WindowSize", size(width, 50));
     raw.insert("MaxWindowSize", size(width, 50));
-    raw.insert("WindowTitle", Value::from("Proxy Terminal"));
+    raw.insert("WindowTitle", Value::Str(WINDOW_TITLE.with(|t| t.borrow().clone()).unwrap_or_else(|| "Proxy Terminal".into())));
     let mut ui = Map::new();
     ui.insert("RawUI", Value::map(raw));
     ui.insert("SupportsVirtualTerminal", Value::Bool(true));
@@ -820,7 +855,7 @@ pub fn hex(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     };
     for value in values {
         let (bytes, label, path) = if args.has("path") {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             let bytes = std::fs::read(&path).or_else(|_| failed("hex", format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(&path))))?;
             let shown = crate::value::path_text(&path);
             (bytes, shown.clone(), shown)
@@ -951,7 +986,7 @@ pub fn from_psd1(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let rest = args.take_rest();
     if args.has("localized") {
         let dir = match args.value("dir") {
-            Some(d) => path_of(shell, d),
+            Some(d) => path_of(shell, d)?,
             None => shell.cwd.clone(),
         };
         let Some(file) = args.text("file") else { return failed("from-psd1", "--localized needs --file") };
@@ -975,7 +1010,7 @@ pub fn from_psd1(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
     for value in subjects(call.input, rest) {
         let (text, shown) = if args.has("path") {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             match std::fs::read_to_string(&path) {
                 Ok(text) => (text, crate::value::path_text(&path)),
                 Err(_) => return failed("from-psd1", format!("Cannot find path '{}' because it does not exist.", value.to_text())),
@@ -1031,7 +1066,7 @@ pub fn zip(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let Some(archive) = rest.next() else { return failed("zip", "needs the archive to make") };
     let mut sources: Vec<Value> = rest.flat_map(Value::into_items).collect();
     sources.extend(call.input.unwrap_or_default().into_iter().flat_map(Value::into_items));
-    let mut path = path_of(shell, &archive);
+    let mut path = path_of(shell, &archive)?;
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
         let mut name = path.as_os_str().to_os_string();
         name.push(".zip");
@@ -1047,7 +1082,7 @@ pub fn zip(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     // (Folders first, then files, as Compress-Archive takes them)
     let mut resolved = Vec::new();
     for source in &sources {
-        let at = path_of(shell, source);
+        let at = path_of(shell, source)?;
         if !at.exists() {
             return failed("zip", not_a_path(&source.to_text()));
         }
@@ -1094,13 +1129,13 @@ pub fn unzip(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut args = Args::parse("unzip", call.args, &call.bare, &["force", "passthru"])?;
     let mut rest = args.take_rest().into_iter();
     let Some(archive) = rest.next() else { return failed("unzip", "needs the archive to read") };
-    let path = path_of(shell, &archive);
+    let path = path_of(shell, &archive)?;
     if !path.is_file() {
         return failed("unzip", not_a_path(&archive.to_text()));
     }
     let shown = crate::value::path_text(&path);
     let dest = match rest.next() {
-        Some(d) => path_of(shell, &d),
+        Some(d) => path_of(shell, &d)?,
         None => shell.cwd.join(path.file_stem().unwrap_or_default()),
     };
     let bytes = std::fs::read(&path).or_else(|e| failed("unzip", format!("{shown}: {e}")))?;
@@ -1700,7 +1735,7 @@ pub fn to_clixml(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let text = super::clixml::write(&values);
     match args.value("path") {
         Some(file) => {
-            let path = path_of(shell, file);
+            let path = path_of(shell, file)?;
             if args.has("no-clobber") && path.exists() {
                 return failed("to-clixml", format!("The file '{}' already exists.", crate::value::path_text(&path)));
             }
@@ -1719,7 +1754,7 @@ pub fn from_clixml(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut args = Args::parse("from-clixml", call.args, &call.bare, &["path"])?;
     for value in subjects(call.input, args.take_rest()) {
         let text = if args.has("path") {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             let bytes = std::fs::read(&path).or_else(|_| failed("from-clixml", format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(&path))))?;
             read_text_file(&bytes)
         } else {
@@ -2027,7 +2062,7 @@ pub fn select_xml(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let Some(xpath) = args.text("xpath") else { return failed("select-xml", "needs --xpath") };
     for value in subjects(call.input, args.take_rest()) {
         let (text, from) = if args.has("path") {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             let bytes = std::fs::read(&path).or_else(|_| failed("select-xml", format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(&path))))?;
             (read_text_file(&bytes), crate::value::path_text(&path))
         } else {

@@ -260,7 +260,7 @@ fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// or a document opens in the program the computer opens it with. --passthru outputs the process ({Id, ...}). --env
 /// gives a map that is the program's whole environment.
 pub fn start(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
-    let args = Args::parse_leading("start", call.args, &call.bare, &["w|wait", "window", "d|dir=", "passthru", "a|args=", "arg-line=", "verb=", "out=", "err=", "in=", "capture", "info=", "env="])?;
+    let args = Args::parse_leading("start", call.args, &call.bare, &["w|wait", "window", "d|dir=", "passthru", "a|args=", "arg-line=", "verb=", "out=", "err=", "in=", "capture", "info=", "env=", "no-shell"])?;
     // (A ProcessStartInfo's map, given by --info or first: its FileName, ArgumentList or Arguments, WorkingDirectory
     // and redirections)
     let info = args.value("info").cloned().or_else(|| args.rest.first().filter(|v| matches!(v, Value::Map(_))).cloned());
@@ -283,6 +283,11 @@ pub fn start(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         }
         if field("CreateNoWindow").is_none_or(|v| !v.truthy()) && field("UseShellExecute").is_some_and(|v| v.truthy()) {
             rebuilt.push(Value::Str("--window".into()));
+        }
+        // (Without UseShellExecute, .NET's default, only a program starts: a name that isn't one fails, and never goes
+        // to the computer's opener as an address or document)
+        if field("UseShellExecute").is_none_or(|v| !v.truthy()) {
+            rebuilt.push(Value::Str("--no-shell".into()));
         }
         // (Its Environment, the program's whole environment, as .NET gives it)
         if let Some(env @ Value::Map(_)) = field("Environment") {
@@ -403,6 +408,11 @@ fn start_spawned(shell: &mut Shell, args: &Args, what: String, words: Vec<String
     let path = shell.env_var("PATH").unwrap_or_default().to_string();
     let (program, words) = match shell.system.find(&what, &path, &shell.cwd) {
         Some(found) => (found, words),
+        // (--no-shell, as .NET's Process.Start without UseShellExecute: only a program, failing as .NET does)
+        None if args.has("no-shell") => {
+            let cwd = args.text("dir").map(|d| shell.path(&d)).unwrap_or_else(|| shell.cwd.clone());
+            return failed("start", format!("An error occurred trying to start process '{what}' with working directory '{}'. No such file or directory", crate::value::path_text(&cwd)));
+        }
         None => {
             // (Not a program: a web address or document, opened as the computer opens it. On Windows through
             // PowerShell's Start-Process, never cmd's start, which would read & | < > in an address as commands)
@@ -719,6 +729,49 @@ pub fn clip(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 /// (which Windows, macOS and Linux have), as Invoke-WebRequest and Invoke-RestMethod: the response's text (read
 /// from JSON with --json; {StatusCode, Content, Headers} with --full), or saved to a file with -o. A status of 400
 /// or more fails, unless --skip-http-error-check; --max-redirects limits the redirects followed.
+/// Why a request failed, as .NET's HttpClient says it: a name that can't be found and a connection refused with
+/// their host and port, else curl's own reason.
+fn request_failure(url: &str, code: i32, err: &str, windows: bool) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h.to_string(), p.to_string()),
+        _ => (authority.to_string(), if url.starts_with("http://") { "80".into() } else { "443".into() }),
+    };
+    match code {
+        6 if windows => format!("No such host is known. ({host}:{port})"),
+        6 => format!("Name or service not known ({host}:{port})"),
+        7 if windows => format!("No connection could be made because the target machine actively refused it. ({host}:{port})"),
+        7 => format!("Connection refused ({host}:{port})"),
+        28 => "The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.".into(),
+        _ => err.trim().trim_start_matches("curl: ").to_string(),
+    }
+}
+
+/// An HTTP status's reason phrase, as .NET names it.
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
 pub fn fetch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse(
         "fetch",
@@ -825,6 +878,12 @@ pub fn fetch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let (code, text, err) = captured(shell, curl, words, body.map(String::into_bytes))?;
     drop(config);
     if code != 0 {
+        // (In a translated script a request that fails stops it where a catch takes it, with .NET's reason, as
+        // Invoke-WebRequest's and Invoke-RestMethod's errors do: 2026-12-11, a script's catch for a site it couldn't
+        // reach never ran)
+        if crate::value::powershell_text() {
+            return Err(Flow::Error(request_failure(&url, code, &err, shell.system.os() == "windows")));
+        }
         return failed("fetch", format!("{url}: {}", err.trim()));
     }
     // (curl's -D - writes each response's headers first: the last block before the body is the final one's)
@@ -832,6 +891,9 @@ pub fn fetch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     // (-SkipHttpErrorCheck: an error's answer is given as any other is)
     if status >= 400 && !args.has("skip-http-error-check") {
         shell.error_status = Some(i64::from(status));
+        if crate::value::powershell_text() {
+            return Err(Flow::Error(format!("Response status code does not indicate success: {status} ({}).", reason_phrase(status))));
+        }
         return failed("fetch", format!("{url}: the server answered {status}{}", if content.trim().is_empty() { String::new() } else { format!(": {}", content.trim()) }));
     }
     if file.is_some() {
@@ -882,6 +944,9 @@ fn split_response(text: &str) -> (u16, Map, String) {
 /// `read-line [--secret] [prompt]`: a line typed in, as Read-Host (not shown as typed with --secret).
 pub fn read_line(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("read-line", call.args, &call.bare, &["s|secret|assecurestring"])?;
+    if crate::shell::non_interactive() {
+        return Err(Flow::Error("PowerShell is in NonInteractive mode. Read and Prompt functionality is not available.".into()));
+    }
     if let Some(prompt) = args.rest.first() {
         shell.write_out(&format!("{}: ", prompt.to_text()));
     }

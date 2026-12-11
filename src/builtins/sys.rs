@@ -90,7 +90,7 @@ pub fn source(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     if let Value::Block(block) = &value {
         return shell.run_block(block, out);
     }
-    let path = path_of(shell, &value);
+    let path = path_of(shell, &value)?;
     shell.source_file(&path, args.flat_map(Value::into_items).collect(), out)
 }
 
@@ -173,7 +173,7 @@ pub fn transcript(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     match args.rest.first().map(Value::to_text).as_deref() {
         Some("start") => {
             let Some(file) = args.rest.get(1) else { return failed("transcript", "start needs a file") };
-            let path = path_of(shell, file);
+            let path = path_of(shell, file)?;
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -396,7 +396,7 @@ pub fn ps_block(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 }
 
 pub fn clear(shell: &mut Shell, _call: Call, _out: &mut Out) -> Res<()> {
-    shell.write_out("\x1b[2J\x1b[3J\x1b[H");
+    shell.write_out("\x1b[H\x1b[2J\x1b[3J");
     Ok(())
 }
 

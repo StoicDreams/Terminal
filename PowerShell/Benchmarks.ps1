@@ -19,7 +19,8 @@ It ends with exit code 1 when a benchmark failed or couldn't be translated, or t
 Run only the benchmarks whose name (the script's name without .ps1) matches one of these wildcards.
 
 .PARAMETER Runs
-How many measured runs of each benchmark each way.
+How many measured runs of each benchmark each way. With fewer than the default 25, differences of a few milliseconds,
+such as proxsh's .ps1 against its .proxsh, change places from one run of the benchmarks to the next.
 
 .PARAMETER Prox
 The proxsh program to time. By default it's built (cargo build --release) and target/release/proxsh is used.
@@ -34,7 +35,7 @@ Show the results without writing them to benchmarks/.
 param(
     [string[]]$Name,
     [ValidateRange(1, 100)]
-    [int]$Runs = 5,
+    [int]$Runs = 25,
     [string]$Prox,
     [string]$Pwsh = 'pwsh',
     [switch]$NoSave

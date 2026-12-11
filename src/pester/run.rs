@@ -213,7 +213,7 @@ pub fn invoke(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let not_followed = not_followed(&config);
     let settings = settings(&config);
     let files = test_files(shell, &settings)?;
-    let loaded: Vec<(PathBuf, Loaded)> = files.into_iter().map(|path| (path.clone(), crate::shell::load_script(&path))).collect();
+    let loaded: Vec<(PathBuf, Loaded)> = files.into_iter().map(|path| (path.clone(), crate::shell::load_script_whole(&path))).collect();
     // (What the runner can't do, PowerShell's own Pester does, when it's installed: a setting the runner hasn't takes
     // the whole run there, since it can be one for the whole run, as CodeCoverage or Tag are; a test file the
     // translator refuses goes there alone, the others running here, and its results are read back into this run.
@@ -266,7 +266,7 @@ pub(super) fn run_alone(shell: &mut Shell, _out: &mut Out) -> Res<()> {
     let Some(path) = shell.place().0 else {
         return Err(Flow::Error("Pester's Describe, It and set-ups run in a test file, with Invoke-Pester".into()));
     };
-    let script = crate::shell::load_script(&path).map_err(Flow::Error)?;
+    let script = crate::shell::load_script_whole(&path).map_err(Flow::Error)?;
     let settings = Settings {
         paths: vec![crate::value::path_text(&path)],
         exclude: Vec::new(),

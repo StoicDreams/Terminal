@@ -1,6 +1,7 @@
 //! The built-in commands, written in Rust so they work the same on every computer with nothing installed.
 
 mod data;
+pub(crate) mod dotnet;
 mod fs;
 mod machine;
 mod clixml;
@@ -48,12 +49,12 @@ macro_rules! commands {
 
 commands! {
     "cd", "cd [folder | - | ~]", "Changes the folder: home with none, the one before with -" => fs::cd;
-    "pwd", "pwd", "The folder" => fs::pwd;
+    "pwd", "pwd [--ps]", "The folder (--ps as PowerShell's PathInfo, its Path shown as a table)" => fs::pwd;
     "pushd", "pushd folder", "Keeps the folder and changes to another" => fs::pushd;
     "popd", "popd", "Goes back to the folder pushd kept" => fs::popd;
     "ls", "ls [-a] [-l] [-R] [-d] [--depth n] [--dirs] [--files] [--hidden] [--filter pattern] [--name] [paths]", "Files and folders, as file values: -a with hidden ones (--hidden only those), -l in long form, -R in every folder below, -d folders named themselves rather than what they hold" => fs::ls;
     "cat", "cat [--lines] [--bytes] [--head n] [--tail n] [files]", "A file's text, or its lines (or bytes)" => fs::cat;
-    "save", "save [-a] [-n] [-p] [--bytes] file [values]", "Writes the values (or the input) to a file as text (or bytes): -a adds to it, -n with no line end" => fs::save;
+    "save", "save [-a] [-n] [-p] [--bytes] [--format] file [values]", "Writes the values (or the input) to a file as text (or bytes): -a adds to it, -n with no line end, --format as Out-File shows them" => fs::save;
     "cp", "cp [-r] [-f] [-n] from... to", "Copies files, and folders with -r; -n keeps one already there, failing" => fs::cp;
     "mv", "mv [-f] [-n] from... to", "Moves or renames files and folders; -n keeps one already there, failing" => fs::mv;
     "rm", "rm [-r] [-f] paths", "Deletes files, and folders with -r; -f says nothing of ones missing" => fs::rm;
@@ -62,9 +63,9 @@ commands! {
     "exists", "exists [--file] [--dir] paths", "Whether every path exists (as a file or folder): succeeds or fails, and outputs true or false" => fs::exists;
     "test", "test -e|-f|-d path", "Whether a path exists, is a file, or is a folder" => fs::test;
     "stat", "stat paths", "File values for paths" => fs::stat;
-    "join-path", "join-path parts...", "Parts of a path joined with the computer's separator" => fs::join_path;
+    "join-path", "join-path [--ps] parts...", "Parts of a path joined with the computer's separator (--ps as Join-Path joins them: \\ as / on Linux and macOS, failing on a drive the computer doesn't have)" => fs::join_path;
     "basename", "basename [--stem] [--ext] path", "A path's last part (without its extension with --stem; only its extension with --ext)" => fs::basename;
-    "dirname", "dirname path", "The folder a path is in" => fs::dirname;
+    "dirname", "dirname [--ps] path", "The folder a path is in (--ps as Split-Path gives it: \\ as / on Linux and macOS)" => fs::dirname;
     "realpath", "realpath paths", "Whole paths, from the folder; fails for one that doesn't exist" => fs::realpath;
     "tempdir", "tempdir [--new [prefix]]", "The folder for temporary files, or a new folder of its own in it" => fs::tempdir;
     "echo", "echo values", "Outputs the values" => text::echo;
@@ -73,6 +74,8 @@ commands! {
     "format", "format template values", "Fills {0}, {1,8}, {2:N2} in the template with the values, as .NET does" => text::format;
     "lines", "lines", "Text split into its lines" => text::lines;
     "split", "split [-r] [--count n] separator [text]", "Text split at a separator (a regular expression with -r, its groups kept as parts), into at most n parts" => text::split;
+    "format-table", "format-table [--list] [--property names] [--hide-headers] [values]", "The values (or the input) laid out as PowerShell's Format-Table (or with --list Format-List) shows them" => text::format_table;
+    "out-string", "out-string [--stream] [--no-newline] [--width n] [values]", "The values (or the input) as the text they're shown as, each line ending with a line end (each line on its own with --stream), as PowerShell's Out-String gives it" => text::out_string;
     "join", "join [separator]", "The input joined into one text" => text::join;
     "trim", "trim [chars] [text]", "Text without spaces (or these characters) at either end" => text::trim;
     "trim-start", "trim-start [chars] [text]", "Text without spaces (or these characters) at its start" => text::trim_start;
@@ -139,7 +142,7 @@ commands! {
     "ps", "ps [--id n] [--name pattern]", "The running processes: Id, ProcessName, Path, CommandLine and Parent" => machine::ps;
     "kill", "kill ids", "Stops processes at once (ids, or processes from ps)" => machine::kill;
     "wait-pid", "wait-pid [--timeout secs] ids", "Waits for processes to end" => machine::wait_pid;
-    "start", "start [--wait] [--window] [--capture] [--dir folder] [--out file] [--err file] [--in file] [--passthru] [--info map] [--env map] program [args]", "Starts a program without waiting for it (or opens a web address or document); --capture keeps its output for proc-output, --env gives its whole environment" => machine::start;
+    "start", "start [--wait] [--window] [--no-shell] [--capture] [--dir folder] [--out file] [--err file] [--in file] [--passthru] [--info map] [--env map] program [args]", "Starts a program without waiting for it (or opens a web address or document, unless --no-shell); --capture keeps its output for proc-output, --env gives its whole environment" => machine::start;
     "proc-exit", "proc-exit process", "A started program's exit code once it has ended" => machine::proc_exit;
     "proc-exited", "proc-exited process", "Whether a process has ended" => machine::proc_exited;
     "proc-output", "proc-output [--errors] process", "What a program started with start --capture wrote" => machine::proc_output;
@@ -168,6 +171,13 @@ commands! {
     "is-type", "is-type value type", "Whether a value is of a PowerShell type: string, int, double, bool, array, hashtable, datetime ..." => data::is_type;
     "type-name", "type-name [--full] value", "The .NET type a PowerShell value would be: String, Int32, Object[], Hashtable ..." => data::type_name;
     "bits", "bits and|or|xor|shl|shr|not a [b]", "Whole numbers' bits" => data::bits;
+    "dotnet-call", "dotnet-call Type.Method argc command [args]", "A .NET method a translated script calls, mapped to a command: checked first and failing as .NET throws" => dotnet::dotnet;
+    "dotnet-string", "dotnet-string method text [args]", "Text's .NET method (Substring, Remove, Insert, IndexOf, LastIndexOf, PadLeft, PadRight, Replace), failing as .NET throws" => dotnet::dotnet_string;
+    "dotnet-check", "dotnet-check Type.Method argc [args]", "A .NET method's arguments checked as .NET checks them, failing as it throws" => dotnet::dotnet_check;
+    "dotnet-target", "dotnet-target [--check] [--method NAME] value", "The value a .NET method is called on, failing when it's null, as PowerShell's call on $null does (and with --method, a string's method on an empty list); --check puts nothing out" => dotnet::dotnet_target;
+    "dotnet-inner", "dotnet-inner text", "An error's own reason: a .NET method's exception without PowerShell's `Exception calling` around it, as a trap's $_ gives" => dotnet::dotnet_inner;
+    "stopwatch", "stopwatch new [--start] | start | stop | restart | reset | elapsed | ms | running stopwatch", ".NET's Stopwatch: made (started), started and stopped where it's held, its time read as it is now" => dotnet::stopwatch;
+    "dotnet-list", "dotnet-list method collection [args]", "A .NET collection's method (Peek, RemoveAt, Insert, a dictionary's Add), changing it where it is and failing as .NET throws" => dotnet::dotnet_list;
     "clone", "clone [--to-array] [value]", "A list's or map's copy: a new one holding the same items, as .NET's Clone gives (--to-array: an array of them, as a collection's ToArray gives)" => data::clone;
     "ref-make", "ref-make name", "A reference to a variable, by its name" => data::ref_make;
     "ref-get", "ref-get ref", "The value of the variable a reference names" => data::ref_get;
@@ -207,7 +217,7 @@ commands! {
     "verbs", "verbs [--verb patterns] [--group names]", "PowerShell's approved verbs" => portable::verbs;
     "from-psd1", "from-psd1 [--path file] [--localized --dir folder --file name --culture name] [text]", "A PowerShell data file's hashtable, nothing in it run" => portable::from_psd1;
     "ps-alias", "ps-alias get|set|new|remove|export|import [--definition patterns] [--exclude patterns] [--option o] [--passthru] [--force] [--as-script] [-a] [--name patterns] [names] [value]", "PowerShell's aliases: Get-, Set-, New-, Remove-, Export- and Import-Alias" => portable::ps_alias;
-    "ps-host", "ps-host", "PowerShell's host, as Get-Host gives it" => portable::ps_host;
+    "ps-host", "ps-host [--title text] [--read-key]", "PowerShell's host, as Get-Host and $Host give it; --title sets the window's title, --read-key waits for a key" => portable::ps_host;
     "hex", "hex [--path] [-e encoding] [--count n] [--offset n] [values]", "Values' (or files') bytes in rows of 16, as Format-Hex shows them" => portable::hex;
     "zip", "zip [--update] [--force] [--store] [--passthru] archive paths", "Files and folders (or those piped) put in a zip archive" => portable::zip;
     "unzip", "unzip [--force] [--passthru] archive [folder]", "A zip archive's files written out in a folder" => portable::unzip;
@@ -245,7 +255,17 @@ pub fn all() -> impl Iterator<Item = &'static Builtin> {
 }
 
 pub fn find(name: &str) -> Option<BuiltinFn> {
-    all().find(|c| c.name == name).map(|c| c.run)
+    // (By a map made once: every command a script runs is looked up here)
+    static BY_NAME: std::sync::OnceLock<HashMap<&'static str, BuiltinFn>> = std::sync::OnceLock::new();
+    BY_NAME.get_or_init(|| {
+        let mut map = HashMap::new();
+        for command in all() {
+            map.entry(command.name).or_insert(command.run);
+        }
+        map
+    })
+    .get(name)
+    .copied()
 }
 
 pub fn usage(name: &str) -> Option<String> {
@@ -408,10 +428,29 @@ pub fn subjects(input: Option<Vec<Value>>, rest: Vec<Value>) -> Vec<Value> {
 }
 
 /// A path from a value: a file's own, or text from the shell's folder.
-pub fn path_of(shell: &Shell, value: &Value) -> PathBuf {
+/// In a translated script, a null path given fails as PowerShell refuses binding it ("Cannot bind argument to
+/// parameter 'Path' because it is null."), where it was left out, as a list's nothing is, and the command ran as if
+/// given none (2026-12-11: `Set-Content -Path $null` wrote to the folder the script was in).
+pub fn no_null_path(values: &[Value]) -> Res<()> {
+    if crate::value::powershell_text() && values.iter().any(|v| matches!(v, Value::Null)) {
+        return Err(Flow::Error("Cannot bind argument to parameter 'Path' because it is null.".into()));
+    }
+    Ok(())
+}
+
+pub fn path_of(shell: &Shell, value: &Value) -> Res<PathBuf> {
     match value {
-        Value::File(file) => file.path.clone(),
-        other => shell.path(&other.to_text()),
+        Value::File(file) => Ok(file.path.clone()),
+        // (A translated script's null or empty path is refused as PowerShell refuses binding it)
+        Value::Null if crate::value::powershell_text() => Err(Flow::Error("Cannot bind argument to parameter 'Path' because it is null.".into())),
+        Value::Str(text) if text.is_empty() && crate::value::powershell_text() => Err(Flow::Error("Cannot bind argument to parameter 'Path' because it is an empty string.".into())),
+        other => {
+            let text = other.to_text();
+            if let Some(drive) = shell.missing_drive(&text) {
+                return Err(Flow::Fail(format!("Cannot find drive. A drive with the name '{drive}' does not exist.")));
+            }
+            Ok(shell.path(&text))
+        }
     }
 }
 
@@ -424,7 +463,10 @@ pub fn regex(pattern: &str) -> Result<crate::regex::Regex, String> {
     if let Some(found) = REGEXES.with(|r| r.borrow().get(pattern).cloned()) {
         return Ok(found);
     }
-    let made = crate::regex::Regex::new(pattern).map_err(|e| format!("'{pattern}' isn't a regular expression it can read: {e}"))?;
+    // (A translated script's pattern .NET can't read fails as PowerShell's does, which stops it where a catch takes it)
+    let made = crate::regex::Regex::new(pattern).map_err(|e| {
+        if crate::value::powershell_text() { e.dotnet_message(pattern) } else { format!("'{pattern}' isn't a regular expression it can read: {e}") }
+    })?;
     REGEXES.with(|r| {
         let mut regexes = r.borrow_mut();
         if regexes.len() > 256 {
@@ -438,7 +480,11 @@ pub fn regex(pattern: &str) -> Result<crate::regex::Regex, String> {
 /// A regular expression made from a pattern the command changed (`(?i)` added, or escaped), its failure naming the
 /// pattern as it was written.
 pub fn regex_as(written: &str, pattern: &str) -> Result<crate::regex::Regex, String> {
-    regex(pattern).map_err(|e| e.replacen(&format!("'{pattern}'"), &format!("'{written}'"), 1))
+    regex(pattern).map_err(|e| match crate::value::powershell_text() {
+        // (.NET's message is of the pattern as written, where in it, not of the one made from it)
+        true => regex(written).err().unwrap_or(e),
+        false => e.replacen(&format!("'{pattern}'"), &format!("'{written}'"), 1),
+    })
 }
 
 /// Text without the terminal's color codes (`ESC [ ... m`).
@@ -467,6 +513,24 @@ pub fn failed_conversion<T>(name: &str, message: impl std::fmt::Display) -> Res<
         return Err(Flow::Error(format!("{name}: {message}")));
     }
     failed(name, message)
+}
+
+/// A cast that fails: in a translated script, as PowerShell's does, `Cannot convert value "x" to type "T". Error:
+/// "reason"`, which stops the script where a catch takes it; else as `failed_conversion` says `plain`.
+pub fn failed_cast<T>(name: &str, value: &Value, type_name: &str, reason: &str, plain: impl std::fmt::Display) -> Res<T> {
+    if crate::value::powershell_text() {
+        return Err(Flow::Error(format!("Cannot convert value \"{}\" to type \"{type_name}\". Error: \"{reason}\"", value.to_text())));
+    }
+    failed_conversion(name, plain)
+}
+
+/// A path that isn't there: `name: written: what`, or in a translated script PowerShell's `Cannot find path 'full'
+/// because it does not exist.`
+pub fn no_path<T>(name: &str, path: &std::path::Path, written: &str, what: &str) -> Res<T> {
+    if crate::value::powershell_text() {
+        return Err(Flow::Fail(format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(path))));
+    }
+    failed(name, format!("{written}: {what}"))
 }
 
 /// A failure of a command, `name: message`.

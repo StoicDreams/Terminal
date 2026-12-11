@@ -20,7 +20,7 @@ fn automatic_variables() {
         ("$PSScriptRoot", "$scriptdir\n"),
         ("$PSCommandPath", "$scriptpath\n"),
         ("$HOME", "$HOME\n"),
-        ("$PWD", "(pwd)\n"),
+        ("$PWD", "(pwd --ps)\n"),
         ("$IsWindows", "$os == \"windows\"\n"),
         ("$IsLinux", "$os == \"linux\"\n"),
         ("$IsMacOS", "$os == \"macos\"\n"),
@@ -32,6 +32,9 @@ fn automatic_variables() {
         ("$PSVersionTable", "{PSVersion: (version \"7.5.0\"), PSEdition: \"Core\", Platform: (if $os == \"windows\" { \"Win32NT\" } else { \"Unix\" }), OS: $os}\n"),
         ("$PSVersionTable.PSVersion", "({PSVersion: (version \"7.5.0\"), PSEdition: \"Core\", Platform: (if $os == \"windows\" { \"Win32NT\" } else { \"Unix\" }), OS: $os}).PSVersion\n"),
         ("$PSStyle", "{}\n"),
+        ("$Host.Name", "(ps-host).name\n"),
+        ("$Host.UI.RawUI.WindowTitle = 'Build'", "ps-host --title (str \"Build\")\n"),
+        ("$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')", "(ps-host --read-key) | ignore\n"),
         ("$it", "$ps_it\n"),
         ("$os", "$ps_os\n"),
         ("$error2", "$error2\n"),
@@ -46,7 +49,6 @@ fn automatic_variables() {
     refuses(&[
         ("$_", "line 1: $_ outside Where-Object, ForEach-Object or catch isn't translated"),
         ("$ErrorActionPreference", "line 1: $ErrorActionPreference isn't translated"),
-        ("$Host", "line 1: $Host isn't translated"),
         ("$ExecutionContext", "line 1: $ExecutionContext isn't translated"),
         ("$Error", "line 1: $Error isn't translated"),
         ("$$", "line 1: $$ isn't translated"),
@@ -96,7 +98,7 @@ fn assignments() {
         ("$ConfirmPreference = 'None'", ""),
         ("$DebugPreference = 'Continue'", ""),
         ("$null = Get-Thing", "Get-Thing | ignore\n"),
-        ("$null = $list.Add(1)", "var-set list += ([1])\n"),
+        ("$null = $list.Add(1)", "dotnet-target --check $list; var-set list += ([1])\n"),
         ("$a, $b = 1, 2", "let ps_values1 = ([1, 2] | list)\nlet a = $ps_values1[0]\nlet b = ($ps_values1 | skip 1 --keep-nulls)\n"),
         ("$a, $b.c = 1, 2", "let ps_values1 = ([1, 2] | list)\nlet a = $ps_values1[0]\nlet b.c = ($ps_values1 | skip 1 --keep-nulls)\n"),
         ("$a, $b[0] = 1, 2", "let ps_values1 = ([1, 2] | list)\nlet a = $ps_values1[0]\nlet b[0] = ($ps_values1 | skip 1 --keep-nulls)\n"),
@@ -294,10 +296,13 @@ fn operators() {
         ("$x -eq 1 -and $y -eq 2", "$x == 1 && $y == 2\n"),
         ("$x -eq 1 -or ($y -eq 2 -and $z)", "$x == 1 || (($y == 2 && (bool $z)))\n"),
         ("(Test-Path a) -and (Test-Path b)", "(bool (exists a)) && (bool (exists b))\n"),
-        ("$s.Contains('x') -and [string]::IsNullOrEmpty($t)", "($s | contains \"x\") && (str $t) == \"\"\n"),
+        ("$s.Contains('x') -and [string]::IsNullOrEmpty($t)", "((dotnet-target $s) | contains \"x\") && (str $t) == \"\"\n"),
+        // (`++` inside a value steps the variable, the value its value before)
+        ("$x++ + 1", "(let ps_was1 = $x; let x += 1; $ps_was1) + 1\n"),
+        ("$x.y++ + $z[0]--", "(let ps_was1 = $x.y; let x.y += 1; $ps_was1) + (let ps_was2 = $z[0]; let z[0] -= 1; $ps_was2)\n"),
     ]);
     refuses(&[
-        ("$x++ + 1", "line 1: ++ inside an expression isn't translated"),
+        ("[Math]::X++ + 1", "line 1: ++ on something other than a variable isn't translated"),
         ("$x -foo $y", "line 1: PowerShell it can't read (has '-' where the statement should end)"),
     ]);
 }
@@ -457,7 +462,7 @@ fn statements() {
         ("function F($a) { $a }\nF -A:3", "fn F(a) {\n    $a\n}\nF --a (3)\n"),
         ("function F([switch]$s) { $s }\nF -s:$true", "fn F(--s) {\n    $s\n}\nF --s:true\n"),
         ("function F([switch]$s) { $s }\nF -s:$x", "fn F(--s) {\n    $s\n}\nF (\"--s:\" + (str (bool $x)))\n"),
-        ("function F($list) { $list.Add(1) }\n$l = [System.Collections.Generic.List[int]]::new()\nF $l", "fn F(list) {\n    var-set list += ([1])\n}\nlet l = (list --of 'System.Collections.Generic.List`1[System.Int32]')\nF $l\n"),
+        ("function F($list) { $list.Add(1) }\n$l = [System.Collections.Generic.List[int]]::new()\nF $l", "fn F(list) {\n    dotnet-target --check $list; var-set list += ([1])\n}\nlet l = (list --of 'System.Collections.Generic.List`1[System.Int32]')\nF $l\n"),
         ("function F($h) { $h['k'] = 1 }\n$m = @{}\nF -h $m", "fn F(h) {\n    let h[\"k\"] = 1\n}\nlet m = {}\nF --h $m\n"),
         ("filter F { $_ * 2 }", "fn F() {\n    for it in (if $input { $input } else { [null] }) {\n        $it * 2\n    }\n}\n"),
         ("begin { 'b' }", "\"b\"\n"),
@@ -499,13 +504,12 @@ fn statements() {
         ("do { try { continue } finally { } } while ($a)", "line 1: continue in a do loop isn't translated"),
         ("switch -File ($a) { 'a' { 'a' } }", "line 1: switch -file isn't translated"),
         ("switch ($a) { { $x = 1; $_ } { 'block' } }", "line 1: a switch case that is a block of more than one statement isn't translated"),
-        ("function F($a) { $a }\nF -Other 1", "line 2: F's -Other isn't translated"),
-        ("function F($h) { $h.k = 1 }\nF $_", "line 2: $_ outside Where-Object, ForEach-Object or catch isn't translated"),
+                ("function F($h) { $h.k = 1 }\nF $_", "line 2: $_ outside Where-Object, ForEach-Object or catch isn't translated"),
         ("try { 1 } catch { 2 } catch { 3 }", "line 1: more than one catch block isn't translated"),
         ("break outer", "line 1: break to a label isn't translated"),
         ("continue outer", "line 1: continue to a label isn't translated"),
         (":outer foreach ($i in 1) { }", "line 1: loop labels (:name) isn't translated"),
-        ("class Foo { }", "line 1: 'class' isn't translated"),
+        ("class Foo { [int] $X }", "line 1: the class Foo (only a class whose properties and methods are all static is) isn't translated"),
         ("enum Color { Red }", "line 1: 'enum' isn't translated"),
         ("using namespace System.IO", "line 1: 'using' isn't translated"),
         ("data { 'x' }", "line 1: 'data' isn't translated"),
@@ -558,7 +562,7 @@ fn commands() {
         ("cargo build 3>$null", "cargo build\n"),
         ("cargo build 3>&1", "cargo build\n"),
         ("cargo build | Out-Null", "cargo build | ignore\n"),
-        ("cargo build | Out-String", "cargo build | join \"\\n\"\n"),
+        ("cargo build | Out-String", "cargo build | out-string\n"),
         ("npm ci && npm test", "npm ci && npm test\n"),
         ("npm ci || exit 1", "npm ci || exit 1\n"),
         ("which git", "^which git\n"),
@@ -589,14 +593,17 @@ fn commands() {
         ("\"a\" | ForEach-Object { $_ }", "\"a\" | each { $it }\n"),
         ("$x | Write-Host", "$x | print\n"),
         ("$x | & $f", "$x | run $f\n"),
-        ("$a > out.txt", "$a | save out.txt\n"),
-        ("$a >> out.txt", "$a | save -a out.txt\n"),
+        ("$a > out.txt", "$a | save --format out.txt\n"),
+        ("$a >> out.txt", "$a | save --format -a out.txt\n"),
         ("$a > $null", "$a | ignore\n"),
         ("$a 2> e.txt", "$a\n"),
         ("Get-ChildItem -WhatIf", "print (\"What if: Get-ChildItem\")\n"),
         ("Remove-Item a.txt -WhatIf", "print (\"What if: Remove-Item\" + \" on \" + (str a.txt))\n"),
         ("Remove-Item a.txt -WhatIf:$false", "rm a.txt\n"),
         ("Remove-Item a.txt -WhatIf:$dry", "if (bool $dry) { print (\"What if: Remove-Item\" + \" on \" + (str a.txt)) } else { rm a.txt }\n"),
+        // (An item piped to it is its path, each run as a command of its own)
+        ("Get-Thing | Remove-Item -WhatIf:$dry", "Get-Thing | each { if (bool $dry) { print (\"What if: Remove-Item\" + \" on \" + (str $it)) } else { rm $it } }\n"),
+        ("Get-Thing | Remove-Item -ErrorAction Stop", "Get-Thing | each { with-stop { rm $it } }\n"),
         ("Remove-Item a.txt -Confirm:$false", "rm a.txt\n"),
         ("Get-Item ./x -ErrorAction Stop", "with-stop { stat ./x }\n"),
         ("Get-Item ./x -ErrorAction Stop | Select-Object -First 1", "with-stop { stat ./x } | first 1\n"),
@@ -614,7 +621,6 @@ fn commands() {
         ("cargo build 1>&2", "line 1: 1>&2 isn't translated"),
         ("Get-AzVM", "line 1: the cmdlet Get-AzVM isn't translated"),
         ("$x | 1", "line 1: a value after '|' isn't translated"),
-        ("Get-Thing | Remove-Item -WhatIf:$dry", "line 1: Remove-Item -WhatIf set by a value, after '|' isn't translated"),
         ("Write-Host @params", "line 1: splatting (@params) to Write-Host isn't translated"),
         ("Write-Host 'a' -Foo", "line 1: Write-Host's -Foo isn't translated"),
         ("Get-Content -Path", "line 1: Get-Content -Path without a value isn't translated"),
@@ -689,7 +695,6 @@ fn other_parts_of_the_language() {
     ]);
     refuses(&[
         ("$y = @args", "line 1: splatting (@args) isn't translated"),
-        ("$y = ++$x", "line 1: the ++ operator in an expression isn't translated"),
         ("$ErrorActionPreference = if ($x) { 'Stop' }", "line 1: $ErrorActionPreference set to something other than Stop or Continue isn't translated"),
         ("for ($i = 0; $i -lt 3) { $i }", "line 1: PowerShell it can't read (needs ';')"),
         ("$f = { if ($a) { 1 } elseif ($b) { 2 } else { 3 }; foreach ($i in 1) { }; for (;;) { break }; do { } while ($a); while ($a) { }; switch ($a) { 1 { } }; try { } catch { } finally { }; throw 'x'; return 1; exit 1; begin { }; tool -p:$x $y; & $z; . $w; \"a$(1)\"; @(1); $(2); (3); @{ a = 1 }; -$x; $x[1]; $a ? $b : $c; [int]$x; $x.y(1); [m]::n(2); 1, 2; $v = 1; $x++; [m]::n; [int] }", "line 1: the .y() method isn't translated; line 1: [m]::n() isn't translated; line 1: [m]::n isn't translated; line 1: the type [int] as a value isn't translated"),
@@ -772,5 +777,19 @@ fn setting_part_of_the_pipeline_item_changes_the_item() {
     translates(&[
         ("$items | ForEach-Object { $_.Done = 1 }", "$items | each { let it.Done = 1 }\n"),
         ("$items | ForEach-Object { $PSItem['k'] = 2 }", "$items | each { let it[\"k\"] = 2 }\n"),
+    ]);
+}
+
+/// Values joined by commas given to a program are given it as written, one argument each, as PowerShell 7 gives them:
+/// `--reporter=list,json` reached Playwright as `--reporter=list` and `json`, which it took for a test file named json
+/// ("No tests found", 2026-12-11). A cmdlet or function still gets a list, and a list made in parentheses is its items.
+#[test]
+fn values_joined_by_commas_reach_a_program_as_written() {
+    translates(&[
+        ("& npx playwright test --reporter=list,json", "npx playwright test --reporter=list,json\n"),
+        ("node a.js $a,$b 1,2 \"x\",y --k=$a,b", "node a.js '$a,$b' 1,2 '\"x\",y' '--k=$a,b'\n"),
+        ("node a.js $a, $b", "node a.js '$a,' '$b'\n"),
+        ("node a.js ($a, $b)", "node a.js ([$a, $b])\n"),
+        ("Write-Output a,b", "[\"a\", \"b\"]\n"),
     ]);
 }

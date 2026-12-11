@@ -505,14 +505,16 @@ impl<'a> Lexer<'a> {
             }
             Some(c @ ('?' | '$' | '^')) => Ok((Tok::Variable(Var { name: c.to_string(), scope: None }), p + 2)),
             Some(c) if ident(c) => {
+                // (`?` is part of a variable's name: `$port?` is the variable port?, as PowerShell reads it)
+                let named = |c: char| ident(c) || c == '?';
                 let mut end = p + 1;
-                while self.at(end).is_some_and(ident) {
+                while self.at(end).is_some_and(named) {
                     end += 1;
                 }
                 // (A scope or drive: $env:PATH, $global:x)
-                if self.at(end) == Some(':') && self.at(end + 1).is_some_and(ident) {
+                if self.at(end) == Some(':') && self.at(end + 1).is_some_and(named) {
                     end += 1;
-                    while self.at(end).is_some_and(ident) {
+                    while self.at(end).is_some_and(named) {
                         end += 1;
                     }
                 }
@@ -1013,9 +1015,11 @@ mod tests {
     #[test]
     fn members_and_static_members() {
         assert_eq!(
-            tokens("$a?.b $d::e", Mode::Expression),
+            tokens("${a}?.b $d::e", Mode::Expression),
             vec![Tok::Variable(var("a", None)), Tok::QDot, word("b"), Tok::Variable(var("d", None)), Tok::ColonColon, word("e")]
         );
+        // (`?` is part of a variable's name, as PowerShell reads it: `$a?.b` is the variable a?'s b)
+        assert_eq!(tokens("$a?.b $global:x?", Mode::Expression), vec![Tok::Variable(var("a?", None)), Tok::Dot, word("b"), Tok::Variable(var("x?", Some("global")))]);
         // (After `.` the parser reads the member's name itself: a name, text, or a variable)
         let c: Vec<char> = "x.Name.Length x.\"$k\" x.$v x. ".chars().collect();
         let lines = newlines(&c);

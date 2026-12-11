@@ -24,11 +24,35 @@ const MAX_DEPTH: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     message: String,
+    /// Where in the pattern it was found (in characters), when it was
+    at: Option<usize>,
 }
 
 impl Error {
     fn at(message: impl Into<String>, at: usize) -> Error {
-        Error { message: format!("{} (at character {})", message.into(), at + 1) }
+        Error { message: format!("{} (at character {})", message.into(), at + 1), at: Some(at) }
+    }
+
+    fn new(message: impl Into<String>) -> Error {
+        Error { message: message.into(), at: None }
+    }
+
+    /// The error as .NET's Regex says it of `pattern`, as a translated PowerShell script shows it: `Invalid
+    /// pattern '(' at offset 1. Not enough )'s.`
+    pub fn dotnet_message(&self, pattern: &str) -> String {
+        let end = pattern.chars().count();
+        let after = self.at.map_or(end, |at| at + 1);
+        let at_char = |i: usize| pattern.chars().nth(i).map(String::from).unwrap_or_default();
+        let (offset, reason) = match &self.message {
+            m if m.contains("not enough )'s") => (end, "Not enough )'s.".to_string()),
+            m if m.contains("too many )'s") => (after, "Too many )'s.".to_string()),
+            m if m.contains("class [...] isn't closed") => (end, "Unterminated [] set.".to_string()),
+            m if m.contains("ends with a \\") => (end, "Illegal \\ at end of pattern.".to_string()),
+            m if m.contains("nested quantifier") => (after, format!("Nested quantifier '{}'.", at_char(after - 1))),
+            m if m.contains("follows nothing") => (after, format!("Quantifier '{}' following nothing.", at_char(after - 1))),
+            m => (after, m.split(" (at character").next().unwrap_or(m).to_string()),
+        };
+        format!("Invalid pattern '{pattern}' at offset {offset}. {reason}")
     }
 }
 
@@ -791,7 +815,7 @@ struct Compiler<'a> {
 impl Compiler<'_> {
     fn push(&mut self, inst: Inst) -> Result<usize, Error> {
         if self.insts.len() >= MAX_PROGRAM {
-            return Err(Error { message: "the pattern is too large (its counted repeats write out too many steps)".into() });
+            return Err(Error::new("the pattern is too large (its counted repeats write out too many steps)"));
         }
         self.insts.push(inst);
         Ok(self.insts.len() - 1)
@@ -800,8 +824,8 @@ impl Compiler<'_> {
     fn group_number(&self, id: &GroupId) -> Result<usize, Error> {
         match id {
             GroupId::Number(n) if *n < self.groups => Ok(*n),
-            GroupId::Number(n) => Err(Error { message: format!("there's no group {n} for a reference to it") }),
-            GroupId::Name(name) => self.numbers.get(name).copied().ok_or_else(|| Error { message: format!("there's no group named '{name}' for a reference to it") }),
+            GroupId::Number(n) => Err(Error::new(format!("there's no group {n} for a reference to it"))),
+            GroupId::Name(name) => self.numbers.get(name).copied().ok_or_else(|| Error::new(format!("there's no group named '{name}' for a reference to it"))),
         }
     }
 
@@ -855,7 +879,7 @@ impl Compiler<'_> {
                 } else {
                     let octal: String = digits.chars().take(3).take_while(|d| d.is_digit(8)).collect();
                     if octal.is_empty() {
-                        return Err(Error { message: format!("there's no group {number} for a reference to it") });
+                        return Err(Error::new(format!("there's no group {number} for a reference to it")));
                     }
                     let code = u32::from_str_radix(&octal, 8).expect("octal digits") & 0xFF;
                     let chars: Vec<Node> = std::iter::once(char::from_u32(code).expect("a byte")).chain(digits.chars().skip(octal.len())).map(|c| literal(c, *fold)).collect();
@@ -1014,6 +1038,7 @@ impl Search<'_> {
                         "matching '{}' took over {} steps, so it was stopped (a pattern that can match the same text in many ways, as (a+)+ can, tries paths without end)",
                         inner.pattern, self.budget
                     ),
+                    at: None,
                 });
             }
             let ok = match &inner.program[pc] {
@@ -1361,7 +1386,7 @@ impl Regex {
     fn captures_counted<'t>(&self, text: &'t str, start: usize, steps: &mut u64) -> Result<Option<Captures<'t>>, Error> {
         let inner = &*self.inner;
         if !text.is_char_boundary(start) {
-            return Err(Error { message: format!("the search start {start} isn't at a char of the text") });
+            return Err(Error::new(format!("the search start {start} isn't at a char of the text")));
         }
         let budget = BUDGET_BASE + STEPS_PER_BYTE * text.len() as u64;
         let mut search = Search { inner, text, start, steps: *steps, budget };
@@ -2017,4 +2042,15 @@ mod tests {
         assert!(re("a").captures_at("a", 2).is_err());
         assert_eq!(re("a").captures_at("éa", 2).unwrap().unwrap().get(0).unwrap().start(), 2);
     }
+
+    /// A pattern that can't be read is said as .NET's Regex says it, for a translated script's errors.
+    #[test]
+    fn errors_are_said_as_dotnet_says_them() {
+        let message = |p: &str| Regex::new(p).err().map(|e| e.dotnet_message(p)).unwrap_or_default();
+        assert_eq!(message("("), "Invalid pattern '(' at offset 1. Not enough )'s.");
+        assert_eq!(message("a)"), "Invalid pattern 'a)' at offset 2. Too many )'s.");
+        assert_eq!(message("[a"), "Invalid pattern '[a' at offset 2. Unterminated [] set.");
+        assert_eq!(message("a\\"), "Invalid pattern 'a\\' at offset 2. Illegal \\ at end of pattern.");
+    }
+
 }

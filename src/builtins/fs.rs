@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub fn cd(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let target = match call.args.first() {
+    // (Set-Location $null goes home, as no folder does)
+    let target = match call.args.first().filter(|v| !(matches!(v, Value::Null) && crate::value::powershell_text())) {
         None => match shell.home() {
             Some(home) => home,
             None => return failed("cd", "no home folder is set"),
@@ -17,20 +18,44 @@ pub fn cd(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
             Some(old) => PathBuf::from(old),
             None => return failed("cd", "no folder before this one"),
         },
-        Some(value) => path_of(shell, value),
+        Some(value) => path_of(shell, value)?,
     };
     shell.change_dir(&target)
 }
 
-pub fn pwd(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
-    let here = Value::Str(path_text(&shell.cwd));
-    shell.emit(out, here);
+/// `pwd [--ps]`: the folder; --ps as PowerShell's PathInfo, which Get-Location and $PWD give: its Path (shown as a
+/// table of it) and written as its path in text.
+pub fn pwd(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("pwd", call.args, &call.bare, &["ps"])?;
+    let text = path_text(&shell.cwd);
+    if !args.has("ps") {
+        shell.emit(out, Value::Str(text));
+        return Ok(());
+    }
+    let windows = shell.system.os() == "windows";
+    let root = if windows { text.split_once(':').map(|(d, _)| d.to_string()).unwrap_or_default() } else { "/".into() };
+    let mut name = crate::value::Map::new();
+    name.insert("Name", Value::Str(root.clone()));
+    name.insert("Root", Value::Str(if windows { format!("{root}:\\") } else { "/".into() }));
+    name.insert("ToString", Value::Str(root));
+    let mut provider = crate::value::Map::new();
+    provider.insert("Name", Value::from("FileSystem"));
+    provider.insert("ToString", Value::from("Microsoft.PowerShell.Core\\FileSystem"));
+    let mut info = crate::value::Map::new();
+    info.insert("Path", Value::Str(text.clone()));
+    info.insert("Drive", Value::map(name));
+    info.insert("Provider", Value::map(provider));
+    info.insert("ProviderPath", Value::Str(text.clone()));
+    info.insert("ToString", Value::Str(text));
+    // (Its table shows its Path alone, as PowerShell's format data has it)
+    info.insert("PSView", Value::list(vec![Value::Int(0)]));
+    shell.emit(out, Value::map(info));
     Ok(())
 }
 
 pub fn pushd(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     let Some(value) = call.args.first() else { return failed("pushd", "needs a folder") };
-    let target = path_of(shell, value);
+    let target = path_of(shell, value)?;
     let before = shell.cwd.clone();
     shell.change_dir(&target)?;
     shell.dirs.push(before);
@@ -74,10 +99,16 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let recurse = args.has("recurse") || depth.is_some();
     let most_depth = if recurse { depth.map(|d| d.max(0) as usize).unwrap_or(usize::MAX) } else { 0 };
     let filter = args.text("filter");
-    let paths = if args.rest.is_empty() { vec![Value::Str(".".into())] } else { args.rest.clone() };
+    // (Paths piped to it are listed, as PowerShell binds them to Get-ChildItem's -Path; a null piped is the folder)
+    let paths = match call.input {
+        // (A null path is the folder, as Get-ChildItem $null lists it)
+        _ if !args.rest.is_empty() => args.rest.iter().map(|p| if matches!(p, Value::Null) { Value::Str(".".into()) } else { p.clone() }).collect(),
+        Some(items) => items.into_iter().map(|item| if matches!(item, Value::Null) { Value::Str(".".into()) } else { item }).collect(),
+        None => vec![Value::Str(".".into())],
+    };
     let mut found = Vec::new();
     for value in paths.into_iter().flat_map(Value::into_items) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             // (Get-ChildItem -Recurse reads a path that isn't there as a name to find in its folder and below, finding
@@ -89,7 +120,7 @@ pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 found.extend(below.into_iter().filter(|f| Path::new(&f.name).file_name().is_some_and(|n| crate::glob::matches(&leaf, &n.to_string_lossy(), true))));
                 continue;
             }
-            Err(_) => return failed("ls", format!("{}: no such file or folder", value.to_text())),
+            Err(_) => return super::no_path("ls", &path, &value.to_text(), "no such file or folder"),
         };
         // (-d: a folder named is listed itself, not what's in it, as Unix's ls -d lists it)
         if meta.is_dir() && !args.has("itself") {
@@ -171,9 +202,10 @@ fn list_dir(os: &str, dir: &Path, prefix: &str, depth: usize, most_depth: usize,
 
 pub fn cat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("cat", call.args, &call.bare, &["lines", "raw", "head|totalcount=", "tail=", "bytes"])?;
+    super::no_null_path(&args.rest)?;
     if args.has("bytes") {
         for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
-            let path = path_of(shell, &value);
+            let path = path_of(shell, &value)?;
             let bytes = std::fs::read(&path).or_else(|e| failed("cat", format!("{}: {e}", value.to_text())))?;
             shell.emit(out, Value::list(bytes.into_iter().map(|b| Value::Int(i64::from(b))).collect()));
         }
@@ -188,7 +220,7 @@ pub fn cat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
     let by_lines = args.has("lines") || args.value("head").is_some() || args.value("tail").is_some();
     for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         // (Read as lines, a file's last line ends with it, so it isn't run into the next file's first, as Get-Content
         // gives each file's lines)
         if by_lines && !text.is_empty() && !text.ends_with('\n') {
@@ -198,7 +230,7 @@ pub fn cat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             // (Text in UTF-16 with its byte order mark is read as such, as Get-Content reads it)
             Ok(bytes) => text.push_str(&super::portable::read_text_file(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return failed("cat", format!("{}: no such file", value.to_text()));
+                return super::no_path("cat", &path, &value.to_text(), "no such file");
             }
             Err(e) => return failed("cat", format!("{}: {e}", value.to_text())),
         }
@@ -227,10 +259,14 @@ pub fn cat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     Ok(())
 }
 
+/// `save [-a] [-n] [-p] [--bytes] [--format] file [values]`: --format writes a translated script's values as
+/// PowerShell's Out-File and `>` do, shown as on an output 80 characters wide (objects as tables), where Set-Content
+/// writes each value's text.
 pub fn save(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let mut args = Args::parse("save", call.args, &call.bare, &["a|append", "n|no-newline", "f|force", "bytes", "p|parents"])?;
+    let mut args = Args::parse("save", call.args, &call.bare, &["a|append", "n|no-newline", "f|force", "bytes", "p|parents", "format"])?;
     let mut rest = args.take_rest().into_iter();
     let Some(file) = rest.next() else { return failed("save", "needs a file") };
+    super::no_null_path(std::slice::from_ref(&file))?;
     let values: Vec<Value> = if rest.len() > 0 { rest.collect() } else { call.input.unwrap_or_default() };
     let bytes: Vec<u8> = if args.has("bytes") {
         // (Each a byte, 0 to 255, as -AsByteStream takes them: one that isn't fails rather than being cut or left out)
@@ -243,13 +279,32 @@ pub fn save(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
         }
         bytes
     } else {
-        let mut text = values_text(&values);
-        if args.has("no-newline") && text.ends_with('\n') {
+        // (Whether the text ends with a line end it was given, which -n takes off)
+        let mut ended = true;
+        let mut text = if args.has("format") && crate::value::powershell_text() {
+            let mut formatting = crate::ps_format::Formatting::default();
+            formatting.plain = true;
+            formatting.windows = shell.system.os() == "windows";
+            let mut text: String = values.iter().flat_map(|v| formatting.lines(v)).map(|line| line + "\n").collect();
+            if formatting.pending_blank {
+                text.push('\n');
+            }
+            text
+        } else if crate::value::powershell_text() {
+            // (Set-Content writes each item's text, as .NET's ToString gives it: an object's as @{Name=value})
+            // (-NoNewline writes them one after another, with no line between)
+            let end = if args.has("no-newline") { "" } else { "\n" };
+            ended = false;
+            values.into_iter().flat_map(Value::into_items).map(|v| v.to_text() + end).collect()
+        } else {
+            values_text(&values)
+        };
+        if ended && args.has("no-newline") && text.ends_with('\n') {
             text.pop();
         }
         text.into_bytes()
     };
-    let path = path_of(shell, &file);
+    let path = path_of(shell, &file)?;
     if args.has("parents")
         && let Some(dir) = path.parent()
     {
@@ -329,6 +384,7 @@ pub(super) fn write_whole_with(path: &Path, fill: &mut dyn FnMut(&mut std::fs::F
 
 /// The sources and the destination of cp and mv.
 fn from_to(shell: &Shell, name: &str, rest: Vec<Value>) -> Res<(Vec<(PathBuf, String)>, PathBuf)> {
+    super::no_null_path(&rest)?;
     let mut all: Vec<Value> = rest.into_iter().flat_map(Value::into_items).collect();
     if all.len() < 2 {
         return failed(name, "needs what to copy and where to");
@@ -336,8 +392,8 @@ fn from_to(shell: &Shell, name: &str, rest: Vec<Value>) -> Res<(Vec<(PathBuf, St
     if all.iter().any(names_nothing) {
         return failed(name, "an empty path names nothing");
     }
-    let to = path_of(shell, &all.pop().expect("two"));
-    let from = all.iter().map(|v| (path_of(shell, v), v.to_text())).collect();
+    let to = path_of(shell, &all.pop().expect("two"))?;
+    let from = all.iter().map(|v| Ok((path_of(shell, v)?, v.to_text()))).collect::<Res<_>>()?;
     Ok((from, to))
 }
 
@@ -423,7 +479,7 @@ pub fn cp(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     }
     for (path, written) in from {
         if !path.exists() {
-            return failed("cp", format!("{written}: no such file or folder"));
+            return super::no_path("cp", &path, &written, "no such file or folder");
         }
         if path.is_dir() && !args.has("recurse") {
             return failed("cp", format!("{written} is a folder: copy it with -r"));
@@ -453,7 +509,7 @@ pub fn mv(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     }
     for (path, written) in from {
         if path.symlink_metadata().is_err() {
-            return failed("mv", format!("{written}: no such file or folder"));
+            return super::no_path("mv", &path, &written, "no such file or folder");
         }
         let target = if to.is_dir() { to.join(path.file_name().unwrap_or_default()) } else { to.clone() };
         // (-n: one already there is kept, as Move-Item without -Force and File.Move keep it)
@@ -474,6 +530,7 @@ pub fn rm(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     let mut args = Args::parse("rm", call.args, &call.bare, &["r|R|recurse", "f|force"])?;
     // (Nothing piped to it deletes nothing, as Remove-Item given an empty pipeline does)
     let piped = call.input.is_some();
+    super::no_null_path(&args.rest)?;
     let targets = subjects(call.input, args.take_rest());
     if targets.is_empty() && !args.has("force") && !piped {
         return failed("rm", "needs what to delete");
@@ -483,12 +540,12 @@ pub fn rm(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
         if names_nothing(&value) {
             return failed("rm", "an empty path names nothing to delete");
         }
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         let Ok(meta) = path.symlink_metadata() else {
             if args.has("force") {
                 continue;
             }
-            return failed("rm", format!("{}: no such file or folder", value.to_text()));
+            return super::no_path("rm", &path, &value.to_text(), "no such file or folder");
         };
         let result = if meta.is_dir() {
             if !args.has("recurse") {
@@ -512,11 +569,12 @@ pub fn rm(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
 
 pub fn mkdir(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("mkdir", call.args, &call.bare, &["p|parents|force", "passthru"])?;
+    super::no_null_path(&args.rest)?;
     if args.rest.is_empty() {
         return failed("mkdir", "needs a folder");
     }
     for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         if path.is_dir() {
             if args.has("parents") {
                 if args.has("passthru") {
@@ -542,7 +600,7 @@ pub fn touch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         return failed("touch", "needs a file");
     }
     for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         // (-p: the folders above it made first, as New-Item -Force makes them)
         if args.has("parents")
             && let Some(dir) = path.parent()
@@ -574,7 +632,8 @@ pub fn exists(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             {
                 return found;
             }
-            let path = path_of(shell, value);
+            // (A path on a drive the computer doesn't have isn't there, as Test-Path says)
+            let Ok(path) = path_of(shell, value) else { return false };
             match (args.has("file"), args.has("dir")) {
                 (true, _) => path.is_file(),
                 (_, true) => path.is_dir(),
@@ -611,7 +670,7 @@ pub fn test(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
         [value] => ("-e", value),
         _ => return failed("test", "needs -e, -f or -d and a path"),
     };
-    let path = path_of(shell, value);
+    let path = path_of(shell, value)?;
     let found = match flag {
         "-e" => path.exists(),
         "-f" => path.is_file(),
@@ -623,18 +682,29 @@ pub fn test(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
 }
 
 pub fn stat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    super::no_null_path(&call.args)?;
     for value in subjects(call.input, call.args) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| value.to_text());
-        let file = FileInfo::read(&path, name).or_else(|_| failed("stat", format!("{}: no such file or folder", value.to_text())))?;
+        let file = FileInfo::read(&path, name).or_else(|_| super::no_path("stat", &path, &value.to_text(), "no such file or folder"))?;
         shell.emit(out, Value::File(Rc::new(file)));
     }
     Ok(())
 }
 
+/// `join-path [--ps] parts`: --ps joins as PowerShell's Join-Path does: `\` is `/` on Linux and macOS, and a path on
+/// a drive the computer doesn't have (`C:` there) fails.
 pub fn join_path(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
-    let parts: Vec<Value> = call.args.into_iter().flat_map(Value::into_items).collect();
+    let args = Args::parse("join-path", call.args, &call.bare, &["ps"])?;
+    let ps = args.has("ps");
+    if ps {
+        super::no_null_path(&args.rest[..args.rest.len().min(1)])?;
+    }
+    let parts: Vec<Value> = args.rest.into_iter().flat_map(Value::into_items).collect();
     let Some((first, rest)) = parts.split_first() else { return failed("join-path", "needs parts to join") };
+    if ps && let Some(drive) = shell.missing_drive(&first.to_text()) {
+        return Err(crate::shell::Flow::Fail(format!("Cannot find drive. A drive with the name '{drive}' does not exist.")));
+    }
     // (Joined as the computer the shell runs on writes paths, not as the one proxsh was built for)
     let style = shell.system.path_style();
     let mut path = first.to_text();
@@ -642,8 +712,13 @@ pub fn join_path(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let text = part.to_text();
         path = style.join(&path, text.trim_start_matches(['/', '\\']));
     }
-    shell.emit(out, Value::Str(path));
+    shell.emit(out, Value::Str(if ps { cmdlet_separators(shell, path) } else { path }));
     Ok(())
+}
+
+/// A path as PowerShell's path cmdlets write it: `\` as `/` on Linux and macOS.
+fn cmdlet_separators(shell: &Shell, path: String) -> String {
+    if shell.system.os() == "windows" { path } else { path.replace('\\', "/") }
 }
 
 pub fn basename(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
@@ -664,20 +739,24 @@ pub fn basename(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     Ok(())
 }
 
+/// `dirname [--ps] paths`: --ps as Split-Path gives it, `\` as `/` on Linux and macOS.
 pub fn dirname(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("dirname", call.args, &call.bare, &["ps"])?;
     let style = shell.system.path_style();
-    for value in subjects(call.input, call.args) {
+    for value in subjects(call.input, args.take_rest()) {
         let parent = style.parent(&value.to_text());
+        let parent = if args.has("ps") { cmdlet_separators(shell, parent) } else { parent };
         shell.emit(out, Value::Str(parent));
     }
     Ok(())
 }
 
 pub fn realpath(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    super::no_null_path(&call.args)?;
     for value in subjects(call.input, call.args) {
-        let path = path_of(shell, &value);
+        let path = path_of(shell, &value)?;
         if path.symlink_metadata().is_err() {
-            return failed("realpath", format!("{}: no such file or folder", value.to_text()));
+            return super::no_path("realpath", &path, &value.to_text(), "no such file or folder");
         }
         shell.emit(out, Value::Str(path_text(&path)));
     }
@@ -746,7 +825,7 @@ fn mode_bits(mode: &Value) -> Option<u32> {
 pub fn file_mode(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     let [path, mode] = call.args.as_slice() else { return failed("file-mode", "needs a path and a mode") };
     let Some(bits) = mode_bits(mode) else { return failed("file-mode", format!("'{}' isn't a file mode: UserRead, UserWrite, UserExecute ...", mode.to_text())) };
-    let path = path_of(shell, path);
+    let path = path_of(shell, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -764,8 +843,8 @@ pub fn file_mode(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
 pub fn link(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("link", call.args, &call.bare, &["hard", "f|force"])?;
     let [target, at] = args.rest.as_slice() else { return failed("link", "needs a target and where the link goes") };
-    let target_path = path_of(shell, target);
-    let at_path = path_of(shell, at);
+    let target_path = path_of(shell, target)?;
+    let at_path = path_of(shell, at)?;
     if args.has("force") && at_path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         let _ = remove_link(&at_path);
     }

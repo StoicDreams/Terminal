@@ -102,7 +102,7 @@ fn control_flow() {
 fn functions_and_parameters() {
     assert_eq!(
         t("function Greet([string]$Name = 'you', [switch]$Loud) { if ($Loud) { $Name.ToUpper() } else { \"Hello, $Name\" } }\nGreet -Name Ann -Loud"),
-        "fn Greet(name = \"you\", --loud) {\n    let name = (str $name)\n    if $loud {\n        ($name | upper)\n    } else {\n        \"Hello, $name\"\n    }\n}\nGreet --name Ann --loud\n"
+        "fn Greet(name = \"you\", --loud) {\n    let name = (str $name)\n    if $loud {\n        ((dotnet-target --method ToUpper $name) | upper)\n    } else {\n        \"Hello, $name\"\n    }\n}\nGreet --name Ann --loud\n"
     );
     assert_eq!(t("[CmdletBinding()]\nparam([int]$Port = 8109, [switch]$Network)\n$Port"), "params(port = 8109, --network)\nlet port = (int --of int32 $port)\n$port\n");
 }
@@ -111,7 +111,7 @@ fn functions_and_parameters() {
 fn pipelines_of_files() {
     assert_eq!(
         t("Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName '.git') } | Select-Object -ExpandProperty Name"),
-        "ls --dirs | where { exists (join-path $it.path \".git\") } | get name\n"
+        "ls --dirs | where { exists (join-path --ps $it.path \".git\") } | get name\n"
     );
     assert_eq!(
         t("Get-ChildItem webapp/wc -Filter *.js | Where-Object { $_.Name -notlike '*.min.js' } | ForEach-Object { $_.FullName -replace '\\.js$', '.min.js' }"),
@@ -125,9 +125,9 @@ fn pipelines_of_files() {
 fn operators_and_methods() {
     assert_eq!(t("'v1.25' -match 'v(\\d+)'; $Matches[1]"), "\"v1.25\" =~ '(?i)v(\\d+)'\n$matches[1]\n");
     assert_eq!(t("'a-b' -replace '-', '+'; 'a b' -split '\\s+'; @('x', 'y') -join ','"), "(\"a-b\" | replace -r -i \"-\" \"+\")\n(\"a b\" | split -r '(?i)\\s+' | list)\n([\"x\", \"y\"] | join \",\")\n");
-    assert_eq!(t("'{0,-5}|{1:N1}' -f 'ab', 1234.56"), "(format \"{0,-5}|{1:N1}\" \"ab\" 1234.56)\n");
+    assert_eq!(t("'{0,-5}|{1:N1}' -f 'ab', 1234.56"), "(format \"{0,-5}|{1:N1}\" \"ab\" (1234.56))\n");
     assert_eq!(t("$items -contains 2; 5 -notin $items; -not $a -and $b -or $c"), "2 ini $items\n5 not-ini $items\n(!$a && (bool $b)) || (bool $c)\n");
-    assert_eq!(t("$s.Trim().ToLower().StartsWith('mi')"), "((($s | trim) | lower) | starts-with \"mi\")\n");
+    assert_eq!(t("$s.Trim().ToLower().StartsWith('mi')"), "((((dotnet-target --method Trim $s) | trim) | lower) | starts-with \"mi\")\n");
     assert_eq!(t("$v = [int]'42' + 1KB; [math]::Round(2.567, 2); [System.IO.Path]::GetTempPath()"), "let v = (int --of int32 \"42\") + 1024\n(round 2.567 2)\n(tempdir)\n");
     assert_eq!(t("$b = $a ?? 'fallback'; $c = $a ? 1 : 2"), "let b = (if null != $a { $a } else { \"fallback\" })\nlet c = (if $a { 1 } else { 2 })\n");
 }
@@ -135,7 +135,7 @@ fn operators_and_methods() {
 #[test]
 fn text_compares_ignoring_case_as_in_powershell_unless_the_c_form_asks() {
     assert_eq!(t("$a -eq 'X'; $a -ieq 'X'; $a -ceq 'X'; $a -ne $b; $a -lt 'm'; $n -gt 3"), "$a eqi \"X\"\n$a eqi \"X\"\n$a == \"X\"\n$a nei $b\n$a lti \"m\"\n$n > 3\n");
-    assert_eq!(t("$l -contains 'x'; $l -ccontains 'x'; 'x' -in $l; 'x' -cnotin $l; $h.ContainsKey('k')"), "\"x\" ini $l\n\"x\" in $l\n\"x\" ini $l\n\"x\" not-in $l\n\"k\" ini $h\n");
+    assert_eq!(t("$l -contains 'x'; $l -ccontains 'x'; 'x' -in $l; 'x' -cnotin $l; $h.ContainsKey('k')"), "\"x\" ini $l\n\"x\" in $l\n\"x\" ini $l\n\"x\" not-in $l\n\"k\" ini (dotnet-target $h)\n");
     assert!(t("switch ($x) { 'a' { 1 } }").contains("if (str $ps_switch1) eqi \"a\" {"));
     assert!(t("switch -CaseSensitive ($x) { 'a' { 1 } }").contains("if (str $ps_switch1) == \"a\" {"));
     assert_eq!(t("$x | Sort-Object -Unique; $x | Sort-Object -Unique -CaseSensitive"), "$x | sort -u -i\n$x | sort --case-sensitive -u\n");
@@ -227,10 +227,20 @@ pub(super) fn ran_as_pwsh(source: &str, expected: &str) {
 /// A translated script run on a played computer (`linux`, `macos` or `windows`), whichever computer runs the tests,
 /// printing what it must there.
 fn ran_on(os: &'static str, source: &str, expected: &str) {
+    let (out, err) = run_on(os, source);
+    assert_eq!((out.as_str(), err.as_str()), (expected, ""), "{os}: {source}\n=> {}", t(source));
+}
+
+/// A PowerShell script run as a `.ps1` on a played Linux, giving what it put out and its errors.
+pub(super) fn ran_ps1(source: &str) -> (String, String) {
+    run_on("linux", source)
+}
+
+fn run_on(os: &'static str, source: &str) -> (String, String) {
     let dir = temp_dir("translated");
     std::fs::write(dir.join("script.ps1"), source).unwrap();
     let out_dir = dir.clone();
-    let (out, err) = std::thread::Builder::new()
+    std::thread::Builder::new()
         .stack_size(crate::cli::STACK_SIZE)
         .spawn(move || {
             let mut played = crate::testing::programs();
@@ -241,8 +251,7 @@ fn ran_on(os: &'static str, source: &str, expected: &str) {
         })
         .unwrap()
         .join()
-        .unwrap();
-    assert_eq!((out.as_str(), err.as_str()), (expected, ""), "{os}: {source}\n=> {}", t(source));
+        .unwrap()
 }
 
 #[test]
@@ -438,14 +447,16 @@ fn a_variable_named_with_any_characters_is_one_variable() {
 }
 
 /// -ErrorAction Stop on a command after '|' stops at its failure (the pipeline run so, when only values come before
-/// it), or is refused: it was dropped, so the script went on past a failure PowerShell stops at.
+/// it; a path cmdlet given its paths by the pipe stops at the item it fails at), or is refused: it was dropped, so the
+/// script went on past a failure PowerShell stops at.
 #[test]
 fn stopping_after_a_pipe_is_kept_or_refused() {
     translates(&[
-        ("$x | Remove-Item -ErrorAction Stop", "with-stop { $x | rm }\n"),
-        ("$y = $x | Get-Item -ea Stop | Select-Object -First 1", "let y = with-stop { $x | stat | first 1 }\n"),
+        ("$x | Remove-Item -ErrorAction Stop", "$x | each { with-stop { rm $it } }\n"),
+        ("$y = $x | Get-Item -ea Stop | Select-Object -First 1", "let y = $x | each { with-stop { stat $it } } | first 1\n"),
+        ("Get-ChildItem | Remove-Item -ErrorAction Stop", "ls | each { with-stop { rm $it } }\n"),
     ]);
-    refuses(&[("Get-ChildItem | Remove-Item -ErrorAction Stop", "line 1: -ErrorAction Stop on a command after another command and '|' isn't translated")]);
+    refuses(&[("Get-ChildItem | Sort-Object -ErrorAction Stop", "line 1: -ErrorAction Stop on a command after another command and '|' isn't translated")]);
 }
 
 /// Get-Item's and Resolve-Path's -Path match its wildcards, as PowerShell's do, and -LiteralPath's name a file: both
@@ -466,7 +477,7 @@ fn get_item_and_resolve_path_match_wildcards_in_path_only() {
 fn a_wildcard_given_as_text_is_not_matched_to_files() {
     translates(&[
         ("Write-Host *.txt", "print \"*.txt\"\n"),
-        ("Join-Path $dir *.log", "join-path $dir \"*.log\"\n"),
+        ("Join-Path $dir *.log", "join-path --ps $dir \"*.log\"\n"),
         ("Remove-Item *.txt", "rm *.txt\n"),
     ]);
 }
@@ -547,4 +558,53 @@ fn a_clone_an_ordered_dictionary_hasnt_is_said_and_the_script_goes_on() {
     let (out, err, _) = run(&dir, "./script.ps1");
     let err = crate::builtins::strip_colors(&err);
     assert_eq!((out.as_str(), err.as_str()), ("after\n", "Method invocation failed because [System.Collections.Specialized.OrderedDictionary] does not contain a method named 'Clone'.\n"));
+}
+
+/// An uncaught exception stops a translated script with exit code 1, its error written, while a cmdlet's
+/// non-terminating error is written and the script goes on.
+#[test]
+fn an_uncaught_exception_stops_the_script_and_a_cmdlets_error_doesnt() {
+    let dir = temp_dir("translated");
+    std::fs::write(dir.join("script.ps1"), "\"abc\".Substring(10)\nWrite-Host after\n").unwrap();
+    let (out, err, code) = run(&dir, "./script.ps1");
+    assert_eq!((out.as_str(), code), ("", 1));
+    assert!(err.contains("Exception calling \"Substring\" with \"1\" argument(s): \"startIndex cannot be larger than length of string. (Parameter 'startIndex')\""), "{err}");
+    std::fs::write(dir.join("script.ps1"), "Get-Item nope.txt\nWrite-Host after\n").unwrap();
+    let (out, _, code) = run(&dir, "./script.ps1");
+    assert_eq!((out.as_str(), code), ("after\n", 0));
+}
+
+/// A statement-ending error (a .NET method's exception, a failed cast, a division by zero) inside a command whose
+/// errors go nowhere (`2>$null`) ends only its statement, as PowerShell writes it to the error stream and goes on;
+/// a `throw`, or any error once errors stop the script, still ends it.
+#[test]
+fn where_errors_go_nowhere_a_statement_ending_error_ends_only_its_statement() {
+    let dir = temp_dir("translated");
+    let cases = [
+        ("& { [IO.File]::ReadAllText('nope.txt'); Write-Host inside } 2>$null\nWrite-Host after", "inside\nafter\n", 0),
+        ("& { [int]'x'; Write-Host inside } 2>$null\nWrite-Host after", "inside\nafter\n", 0),
+        ("function F { 'abc'.Substring(9); Write-Host inside }\nF 2>$null\nWrite-Host after", "inside\nafter\n", 0),
+        ("& { throw 'x'; Write-Host inside } 2>$null\nWrite-Host after", "", 1),
+        ("$ErrorActionPreference = 'Stop'\n& { [IO.File]::ReadAllText('nope.txt') } 2>$null\nWrite-Host after", "", 1),
+        ("& { try { [int]'x' } catch { Write-Host \"caught: $_\" } } 2>$null", "caught: Cannot convert value \"x\" to type \"System.Int32\". Error: \"The input string 'x' was not in a correct format.\"\n", 0),
+    ];
+    for (script, expected, code) in cases {
+        std::fs::write(dir.join("script.ps1"), script).unwrap();
+        let (out, _, got) = run(&dir, "./script.ps1");
+        assert_eq!((out.as_str(), got), (expected, code), "{script}");
+    }
+}
+
+/// Select-String given a pattern .NET can't read ends its statement, as the cmdlet's error does: written, and the
+/// script goes on, unless a try takes it or errors stop the script; a script block's bad syntax fails its Create.
+#[test]
+fn select_strings_bad_pattern_ends_its_statement_and_a_bad_block_fails_create() {
+    let dir = temp_dir("translated");
+    let message = "The string ( is not a valid regular expression: Invalid pattern '(' at offset 1. Not enough )'s.";
+    std::fs::write(dir.join("script.ps1"), "try { 'abc' | Select-String -Pattern '(' } catch { Write-Host \"caught: $_\" }\n'abc' | Select-String -Pattern '('\nWrite-Host after\n$ErrorActionPreference = 'Stop'\n'abc' | Select-String -Pattern '('\nWrite-Host never\n").unwrap();
+    let (out, err, code) = run(&dir, "./script.ps1");
+    assert_eq!((out, code), (format!("caught: {message}\nafter\n"), 1));
+    assert!(crate::builtins::strip_colors(&err).starts_with(&format!("{message}\nError: {message}")), "{err}");
+    std::fs::write(dir.join("script.ps1"), "try { [scriptblock]::Create('if (') } catch { Write-Host $_.Exception.Message.StartsWith('Exception calling \"Create\" with \"1\" argument(s)') }\n").unwrap();
+    assert_eq!(run(&dir, "./script.ps1").0, "True\n");
 }

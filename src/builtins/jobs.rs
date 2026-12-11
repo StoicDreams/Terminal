@@ -314,7 +314,7 @@ pub fn job(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             };
             let job_args: Vec<Plain> = args.value("args").map(|a| a.clone().into_items().iter().map(Plain::from).collect()).unwrap_or_default();
             let cwd = match args.value("dir") {
-                Some(dir) => super::path_of(shell, dir),
+                Some(dir) => super::path_of(shell, dir)?,
                 None => shell.cwd.clone(),
             };
             let (items, state) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(State::Running)));

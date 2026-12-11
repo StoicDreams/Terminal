@@ -747,3 +747,27 @@ fn a_fetch_can_take_an_error_status_and_limit_its_redirects() {
     assert!(calls[1].args.windows(2).any(|w| w == ["--max-redirs", "0"]), "{:?}", calls[1].args);
     assert!(calls[2].args.windows(2).any(|w| w == ["--max-redirs", "3"]), "{:?}", calls[2].args);
 }
+
+/// .NET's Process.Start (a name, a name and arguments, or a ProcessStartInfo without UseShellExecute) starts only a
+/// program: one not found fails with .NET's exception and never goes to the computer's opener, which would take the
+/// name for a web address (2026-12-11: a translated script's Process.Start of a missing program opened a browser).
+#[test]
+fn process_start_of_a_missing_program_fails_and_never_asks_the_opener() {
+    let dir = temp_dir("machine");
+    for script in [
+        "[System.Diagnostics.Process]::Start('nope-prog-x')",
+        "[System.Diagnostics.Process]::Start('nope-prog-x', 'a b')",
+        "$i = [System.Diagnostics.ProcessStartInfo]::new('nope-prog-x')\n[System.Diagnostics.Process]::Start($i)",
+    ] {
+        std::fs::write(dir.join("script.ps1"), format!("try {{ {script} }} catch {{ Write-Host $_.Exception.Message.StartsWith('Exception calling \"Start\"') }}\n")).unwrap();
+        let played = programs().with("xdg-open", |_, _, _, _| 0);
+        let (out, err, code, played) = crate::builtins::testkit::run_on(&dir, played, "./script.ps1");
+        assert_eq!((out.as_str(), err.as_str(), code), ("True\n", "", 0), "{script}");
+        assert!(played.started.lock().unwrap().is_empty() && played.calls().is_empty(), "{script}");
+    }
+    // (Start's own --no-shell, as Process.Start uses: a name that isn't a program fails)
+    let (_, err, code, played) = on(programs().with("xdg-open", |_, _, _, _| 0), "start --no-shell nope-prog-x");
+    assert_eq!(code, 1);
+    assert!(err.contains("An error occurred trying to start process 'nope-prog-x'"), "{err}");
+    assert!(played.started.lock().unwrap().is_empty());
+}

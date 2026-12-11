@@ -110,7 +110,7 @@ pub fn from_csv(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let delimiter = args.text("delimiter").and_then(|d| d.chars().next()).unwrap_or(',');
     let text = match args.value("path") {
         Some(path) => {
-            let path = path_of(shell, path);
+            let path = path_of(shell, path)?;
             std::fs::read_to_string(&path).map_err(|e| Flow::Fail(format!("from-csv: {}: {e}", path.display())))?
         }
         None => subjects(call.input, args.rest.clone()).iter().map(Value::to_text).collect::<Vec<_>>().join("\n"),
@@ -144,7 +144,7 @@ pub fn to_csv(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let args = Args::parse("to-csv", call.args, &call.bare, &["d|delimiter=", "no-header|noheader", "path=", "a|append"])?;
     let delimiter = args.text("delimiter").unwrap_or_else(|| ",".into());
     let records = subjects(call.input, args.rest.clone());
-    let path = args.value("path").map(|p| path_of(shell, p));
+    let path = args.value("path").map(|p| path_of(shell, p)).transpose()?;
     let appending = args.has("append") && path.as_ref().is_some_and(|p| p.exists());
     let Some(first) = records.first() else {
         if let Some(path) = path.filter(|_| !appending) {

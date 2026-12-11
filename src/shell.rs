@@ -45,8 +45,9 @@ pub enum Out {
     /// Kept as values, for a variable, a condition or the next command
     Capture(Vec<Value>),
     Discard,
-    /// Written to a file as text
-    File(std::fs::File),
+    /// Written to a file as text: in a translated script as PowerShell's Out-File writes values, shown as on an output
+    /// 80 characters wide, its formatting kept from value to value
+    File(std::fs::File, Option<Box<crate::ps_format::Formatting>>),
     /// Each value sent down the rest of its pipeline as it comes, so a long command's output shows as it's written
     Stream(Box<Stream>),
 }
@@ -194,6 +195,12 @@ pub struct Shell {
     /// How many `try` blocks (or Pester tests) are running, which a translated script's missing command stops, as
     /// PowerShell's statement-stopping errors stop a try
     trying: usize,
+    /// How many tries were running when this command's errors began going nowhere (`2>$null`): a translated
+    /// script's statement-ending error there (a .NET method's exception, a failed cast) ends its statement only,
+    /// as PowerShell writes it to the error stream and goes on
+    quiet_trying: usize,
+    /// The error a `throw` (or a stop at an error) raised, which ends the script even where errors go nowhere
+    terminating: Option<String>,
     /// Set when the user presses Ctrl+C: loops and the next statement stop
     pub interrupted: Arc<AtomicBool>,
     /// What ends the programs this shell waits for, when it's a job's: set when the job is stopped or let go. (A
@@ -245,6 +252,8 @@ impl Shell {
             error_status: None,
             line: 0,
             trying: 0,
+            quiet_trying: 0,
+            terminating: None,
             interrupted: Arc::new(AtomicBool::new(false)),
             cancel: None,
             history: Vec::new(),
@@ -311,6 +320,18 @@ impl Shell {
     }
 
     /// A path as written, from the shell's folder, with `~` as home.
+    /// The drive a translated PowerShell script's path names that this computer doesn't have: `C:` on Linux and
+    /// macOS, where PowerShell has only its own drives (Env:, Temp: ...) and fails with "Cannot find drive".
+    pub fn missing_drive(&self, text: &str) -> Option<String> {
+        if !crate::value::powershell_text() || self.system.os() == "windows" {
+            return None;
+        }
+        let (drive, _) = text.split_once(':')?;
+        let named = drive.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && drive.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let own = ["alias", "env", "function", "temp", "variable"].iter().any(|d| d.eq_ignore_ascii_case(drive));
+        (named && !own).then(|| drive.to_string())
+    }
+
     pub fn path(&self, text: &str) -> PathBuf {
         // (A PowerShell script's `\` divides folders on every system, as PowerShell reads `.\` and `dir\file` on Linux
         // and macOS too: 2026-12-10, `Get-ChildItem -Path .\` looked for a file named `.\`)
@@ -490,7 +511,13 @@ impl Shell {
                     self.keep(&line);
                 }
             }
-            Out::File(file) => {
+            Out::File(file, Some(formatting)) => {
+                formatting.windows = self.system.os() == "windows";
+                for line in formatting.lines(&value) {
+                    let _ = file.write_all(format!("{line}\n").as_bytes());
+                }
+            }
+            Out::File(file, None) => {
                 let mut lines = Vec::new();
                 value.display_lines(&mut lines);
                 for line in lines {
@@ -648,9 +675,14 @@ impl Shell {
         let path = whole.as_path();
         let Script { block, lines, powershell } = match load_script_as(path, powershell) {
             Ok(loaded) => loaded,
+            // (A PowerShell script exits as `pwsh -File` does: 64 when there's no such file, 1 when it can't be read)
             Err(message) => {
                 self.write_err(&format!("proxsh: {message}"));
-                return 2;
+                return match powershell {
+                    true if !path.is_file() => 64,
+                    true => 1,
+                    false => 2,
+                };
             }
         };
         let scope = self.scopes.len() - 1;
@@ -692,9 +724,23 @@ impl Shell {
         for stmt in &block.stmts {
             self.check_interrupt()?;
             self.line = stmt.line;
-            self.run_stmt(stmt, out)?;
+            match self.run_stmt(stmt, out) {
+                Err(Flow::Error(message)) if self.ends_statement_only(&message) => self.status = 1,
+                other => other?,
+            }
         }
         Ok(())
+    }
+
+    /// Whether an error ends only the statement it's in: in a translated script, inside a command whose errors go
+    /// nowhere (`& { ... } 2>$null`), outside any try begun in it, when it isn't a `throw` or a stop, as PowerShell
+    /// sends a statement-ending error to the error stream and goes on.
+    fn ends_statement_only(&self, message: &str) -> bool {
+        crate::value::powershell_text()
+            && self.errs == ErrTo::Null
+            && self.trying == self.quiet_trying
+            && !self.options.stop_on_error
+            && self.terminating.as_deref() != Some(message)
     }
 
     fn run_stmt(&mut self, stmt: &Stmt, out: &mut Out) -> Res<()> {
@@ -825,6 +871,7 @@ impl Shell {
                 let result = match result {
                     Err(Flow::Error(message)) | Err(Flow::Fail(message)) => match catch {
                         Some((name, handler)) => {
+                            self.terminating = None;
                             self.caught = Some((message.clone(), self.line));
                             // (A failed fetch's status, as PowerShell's $_.Exception.Response.StatusCode)
                             let status = self.error_status.take().map_or(Value::Null, Value::Int);
@@ -852,7 +899,9 @@ impl Shell {
                 {
                     self.line = *line;
                 }
-                Err(Flow::Error(if text.is_empty() { "Stopped by throw".into() } else { text }))
+                let text = if text.is_empty() { "Stopped by throw".to_string() } else { text };
+                self.terminating = Some(text.clone());
+                Err(Flow::Error(text))
             }
             StmtKind::Return(value) => {
                 let value = match value {
@@ -1175,6 +1224,16 @@ impl Shell {
         named && command.args.len() == 1 && command.redirects.is_empty() && !command.program
     }
 
+    /// The PowerShell script a command's name names with `.ps1` added: by its path when it has one, else on the PATH.
+    fn ps1_named(&self, name: &str, path_text: &str) -> Option<PathBuf> {
+        let script = format!("{name}.ps1");
+        if name.contains('/') || name.contains('\\') {
+            let path = self.path(&script);
+            return path.is_file().then_some(path);
+        }
+        self.system.find(&script, path_text, &self.cwd).map(PathBuf::from)
+    }
+
     /// What a command's name names.
     fn resolve(&mut self, command: &Command) -> Res<Target2> {
         let name = self.word_text(&command.name)?;
@@ -1212,6 +1271,11 @@ impl Shell {
         match self.system.find(&name, &path_text, &self.cwd) {
             Some(program) if program.to_lowercase().ends_with(".ps1") => Ok(Target2::Script(PathBuf::from(program))),
             Some(program) => Ok(Target2::Program(program)),
+            // (A translated script's command named without .ps1 is the script of that name, as PowerShell finds
+            // `./tools/build` for tools/build.ps1, or build.ps1 on the PATH)
+            None if crate::value::powershell_text() && !lower.ends_with(".ps1") && self.ps1_named(&name, &path_text).is_some() => {
+                Ok(Target2::Script(self.ps1_named(&name, &path_text).unwrap_or_default()))
+            }
             None if !command.program && self.autoload(&name) => match self.function(&name) {
                 Some(def) => Ok(Target2::Function(def)),
                 None => Ok(Target2::Missing(name)),
@@ -1277,7 +1341,13 @@ impl Shell {
                 &mut file_out
             }
             Some((path, append)) => {
-                file_out = Out::File(open_output(path, *append)?);
+                // (A translated script's values are written as PowerShell shows them, objects as tables)
+                let formatting = crate::value::powershell_text().then(|| {
+                    let mut formatting = crate::ps_format::Formatting::default();
+                    formatting.plain = true;
+                    Box::new(formatting)
+                });
+                file_out = Out::File(open_output(path, *append)?, formatting);
                 &mut file_out
             }
             None => out,
@@ -1291,7 +1361,12 @@ impl Shell {
         };
         // (What runs inside it sends its errors where this command's go)
         let errs = self.errs;
+        let quiet_trying = self.quiet_trying;
         if redirects.stderr_file.is_none() {
+            // (Errors going nowhere from here: the tries begun inside it are the ones that take its errors first)
+            if redirects.stderr == ErrTo::Null && errs != ErrTo::Null {
+                self.quiet_trying = self.trying;
+            }
             self.errs = redirects.stderr;
         }
         let result = match target {
@@ -1316,11 +1391,25 @@ impl Shell {
             Target2::Program(_) => unreachable!("programs run together"),
         };
         self.errs = errs;
+        self.quiet_trying = quiet_trying;
         self.last_program = false;
+        // (A table or list written to a file ends with the line PowerShell leaves after it)
+        if let Out::File(file, Some(formatting)) = out
+            && formatting.pending_blank
+        {
+            let _ = file.write_all(b"\n");
+            formatting.pending_blank = false;
+        }
+        // (A translated script's throw, or stop at an error, ends it even where errors go nowhere, as PowerShell's does)
+        // (In a translated script only the command written with 2>$null keeps its errors quiet: one inside it fails
+        // its statement, which a try takes, or which ends only that statement)
+        let thrown = |shell: &Self, message: &str| {
+            crate::value::powershell_text() && (shell.terminating.as_deref() == Some(message) || shell.options.stop_on_error || errs == ErrTo::Null)
+        };
         match result {
             Ok(()) => Ok(self.status == 0),
             Err(Flow::Fail(message)) => self.failed(&name, message, &redirects, out, 1),
-            Err(Flow::Error(message)) if redirects.stderr == ErrTo::Null && matches!(command_kind(&name, self), Kind::Builtin) => {
+            Err(Flow::Error(message)) if redirects.stderr == ErrTo::Null && matches!(command_kind(&name, self), Kind::Builtin) && !thrown(self, &message) => {
                 let _ = message;
                 self.status = 1;
                 Ok(false)
@@ -1336,16 +1425,26 @@ impl Shell {
         let text = if builtin && !message.starts_with(&format!("{name}:")) { format!("{name}: {message}") } else { message };
         // (`error`'s message is the script's own, as Write-Error's is)
         let text = if name == "error" { text.strip_prefix("error: ").map(str::to_string).unwrap_or(text) } else { text };
+        // (A translated script's error is its message alone, as PowerShell's error record's is: caught, or taken in
+        // with 2>&1)
+        let record = match text.strip_prefix(&format!("{name}: ")) {
+            Some(bare) if builtin && crate::value::powershell_text() => bare.to_string(),
+            _ => text.clone(),
+        };
+        // (A failure that stops the script isn't redirected, as PowerShell's terminating errors aren't: 2026-12-11, a
+        // `Set-Location -ErrorAction Stop` in a block run with `*>&1` was put out as a line and the script went on)
+        let stops = self.options.stop_on_error && crate::value::powershell_text();
         match redirects.stderr {
-            ErrTo::Null => return Ok(false),
-            ErrTo::Out => {
-                self.emit(out, Value::Str(text));
+            ErrTo::Null if !stops => return Ok(false),
+            ErrTo::Out if !stops => {
+                self.emit(out, Value::Str(record));
                 return Ok(false);
             }
-            ErrTo::Term => {}
+            _ => {}
         }
         if self.options.stop_on_error || (self.options.errexit && !crate::value::powershell_text()) {
-            return Err(Flow::Error(text));
+            self.terminating = Some(record.clone());
+            return Err(Flow::Error(record));
         }
         match &redirects.stderr_file {
             Some((path, append)) => {
@@ -1395,7 +1494,7 @@ impl Shell {
                 match out {
                     Out::Print => (self.stdout.output(), None),
                     Out::Discard => (Output::Null, None),
-                    Out::File(file) => (Output::File(file.try_clone().map_err(|e| Flow::Fail(e.to_string()))?), None),
+                    Out::File(file, _) => (Output::File(file.try_clone().map_err(|e| Flow::Fail(e.to_string()))?), None),
                     Out::Capture(_) | Out::Stream(_) => {
                         let (reader, writer) = std::io::pipe().map_err(|e| Flow::Fail(e.to_string()))?;
                         capture_reader = Some(reader);
@@ -1591,15 +1690,12 @@ impl Shell {
         if self.calls >= MOST_CALLS {
             return Err(Flow::Error(format!("{}: scripts called each other more than {MOST_CALLS} deep", path.display())));
         }
-        let Script { block, lines, powershell } = match load_script(path) {
-            Ok(loaded) => loaded,
-            Err(message) => {
-                return match self.untranslated_pwsh(path) {
-                    Some(pwsh) => self.run_with_pwsh(pwsh, path, args, out),
-                    None => Err(Flow::Fail(message)),
-                };
-            }
-        };
+        // (A PowerShell script with anything that isn't translated runs with PowerShell when it's installed; without
+        // it, it runs translated, failing where it reaches what isn't)
+        if let Some(pwsh) = self.untranslated_pwsh(path) {
+            return self.run_with_pwsh(pwsh, path, args, out);
+        }
+        let Script { block, lines, powershell } = load_script(path).map_err(Flow::Fail)?;
         let map = lines.clone();
         self.scopes.push(HashMap::new());
         let scope = self.scopes.len() - 1;
@@ -1652,7 +1748,7 @@ impl Shell {
         if !is_powershell(path) {
             return None;
         }
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = read_script(path).ok()?;
         crate::translate::powershell(&text).is_err().then_some(())?;
         let path_text = self.env_var("PATH").unwrap_or_default().to_string();
         self.system.find("pwsh", &path_text, &self.cwd)
@@ -1820,7 +1916,7 @@ impl Shell {
             }
             Out::Print => system.run(spawn, stdin, self.stdout.output(), stderr),
             Out::Discard => system.run(spawn, stdin, Output::Null, stderr),
-            Out::File(file) => {
+            Out::File(file, _) => {
                 let file = file.try_clone().map_err(|e| Flow::Fail(e.to_string()))?;
                 system.run(spawn, stdin, Output::File(file), stderr)
             }
@@ -2236,6 +2332,9 @@ impl Shell {
     pub fn change_dir(&mut self, path: &Path) -> Res<()> {
         let target = self.path(&crate::value::path_text(path));
         if !target.is_dir() {
+            if crate::value::powershell_text() {
+                return fail(format!("Cannot find path '{}' because it does not exist.", crate::value::path_text(&target)));
+            }
             return fail(format!("{}: no such folder", path.display()));
         }
         let before = std::mem::replace(&mut self.cwd, target);
@@ -2456,8 +2555,10 @@ fn arithmetic(left: &Value, right: &Value, op: BinOp) -> Res<Value> {
             right.type_name()
         )));
     };
+    // (A whole number divided by zero; a translated script's fails as PowerShell's does)
     if matches!(op, BinOp::Div | BinOp::Rem) && b.as_f64() == 0.0 {
-        return Err(Flow::Error("can't divide by zero".into()));
+        let message = if crate::value::powershell_text() { "Attempted to divide by zero." } else { "can't divide by zero" };
+        return Err(Flow::Error(message.into()));
     }
     Ok(match (a, b, op) {
         (Int(x), Int(y), BinOp::Add) => x.checked_add(y).map(Value::Int).unwrap_or(Value::Float(x as f64 + y as f64)),
@@ -2529,6 +2630,11 @@ fn set_path(root: &mut Value, path: &[Value], op: AssignOp, value: Value, how: C
             let Some(i) = first.as_int() else { return Err(Flow::Error("a list's index is a number".into())) };
             let i = if i < 0 { items.len() as i64 + i } else { i };
             let Some(at) = usize::try_from(i).ok().filter(|at| *at < items.len()) else {
+                // (A translated script's index past the end fails as .NET's does: an array's bounds, a list's index)
+                if crate::value::powershell_text() {
+                    let array = items.kind.as_deref().is_none_or(|k| k.ends_with("[]"));
+                    return Err(Flow::Error(crate::builtins::dotnet::index_failure(array)));
+                }
                 return Err(Flow::Error(format!("index {i} is outside the list")));
             };
             if !take_out(&items[at]) {
@@ -2748,16 +2854,64 @@ pub struct Script {
     pub powershell: bool,
 }
 
+thread_local! {
+    /// Whether the program was started with -NonInteractive (on the thread its shell runs on)
+    static NON_INTERACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets whether the program was started with -NonInteractive, so nothing is asked for: for the shells run on this
+/// thread, as the program's arguments are read on the thread its shell runs on.
+pub fn set_non_interactive(on: bool) {
+    NON_INTERACTIVE.with(|cell| cell.set(on));
+}
+
+/// Whether the program was started with -NonInteractive.
+pub fn non_interactive() -> bool {
+    NON_INTERACTIVE.with(std::cell::Cell::get)
+}
+
+/// A script's text, as PowerShell reads a script file: UTF-8 (its byte order mark left out), or UTF-16 with its byte
+/// order mark; bytes that aren't UTF-8 are read as the character that stands for one that can't be read, where
+/// reading the file stopped at them (2026-12-11: a script with one Windows-1252 é wasn't run at all).
+pub fn read_script(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let utf16 = |rest: &[u8], le: bool| {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    Ok(match bytes.as_slice() {
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xff, 0xfe, rest @ ..] => utf16(rest, true),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, false),
+        _ => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        },
+    })
+}
+
 /// A script read and parsed, a `.ps1` translated.
 pub fn load_script(path: &Path) -> Result<Script, String> {
     load_script_as(path, is_powershell(path))
 }
 
-/// A script read as `load_script` reads it, translated from PowerShell when `is_ps1`, whatever its name.
+/// A script read as `load_script` reads it, translated from PowerShell when `is_ps1`, whatever its name: what isn't
+/// translated fails where it's reached (`translate::powershell_to_run`).
 pub fn load_script_as(path: &Path, is_ps1: bool) -> Result<Script, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    load_script_with(path, is_ps1, true)
+}
+
+/// A script read as `load_script` reads it, but a `.ps1` with anything that isn't translated refused: for a program
+/// that hands such a script to PowerShell itself (Pester's runner hands its test files so).
+pub fn load_script_whole(path: &Path) -> Result<Script, String> {
+    load_script_with(path, is_powershell(path), false)
+}
+
+fn load_script_with(path: &Path, is_ps1: bool, put_off: bool) -> Result<Script, String> {
+    let text = read_script(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (source, lines, powershell) = if is_ps1 {
-        let translated = crate::translate::powershell(&text).map_err(|refused| format!("can't run {} without PowerShell: {}", path.display(), refused))?;
+        let translate = if put_off { crate::translate::powershell_to_run } else { crate::translate::powershell };
+        let translated = translate(&text).map_err(|refused| format!("can't run {} without PowerShell: {}", path.display(), refused))?;
         (translated.text, Some(Rc::new(translated.lines)), true)
     } else {
         let marked = crate::translate::marks_powershell(&text);

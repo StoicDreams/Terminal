@@ -121,11 +121,21 @@ pub(crate) fn on_own_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// Translates a PowerShell script to run, each statement that can't be translated failing when it runs, with what
+/// isn't, as PowerShell fails at a command it can't find: so a script runs as far as PowerShell would until it reaches
+/// what isn't translated. It refuses only PowerShell it can't read, and what can't be put off until it runs.
+pub fn powershell_to_run(source: &str) -> Result<Translation, Refused> {
+    on_own_stack(|| translate_with(source, emit::Emitter::lenient()))
+}
+
 fn translate(source: &str) -> Result<Translation, Refused> {
+    translate_with(source, emit::Emitter::new())
+}
+
+fn translate_with(source: &str, mut emitter: emit::Emitter) -> Result<Translation, Refused> {
     let block = powershell::parse(source).map_err(|e| Refused {
         problems: vec![Problem { line: e.line, what: format!("PowerShell it can't read ({})", e.message) }],
     })?;
-    let mut emitter = emit::Emitter::new();
     let Some((text, lines)) = emit::unmark(&emitter.script(&block)) else {
         return Err(Refused {
             problems: vec![Problem { line: 0, what: "its translation can't be read (a mark of its lines is out of place); this is a bug in the translator".into() }],
@@ -179,3 +189,5 @@ mod tests_language;
 mod tests_pester;
 #[cfg(test)]
 mod tests_pwsh;
+#[cfg(test)]
+mod tests_scripts;

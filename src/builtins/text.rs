@@ -121,8 +121,21 @@ pub fn eprint(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
 pub fn format(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut args = call.args.into_iter();
     let Some(template) = args.next() else { return failed("format", "needs a template") };
-    let values: Vec<Value> = args.flat_map(Value::into_items).collect();
-    let text = composite(&template.to_text(), &values).map_err(|e| Flow::Fail(format!("format: {e}")))?;
+    // (A null given is one value, written as nothing, as PowerShell's `"{0}" -f $null` writes it)
+    let values: Vec<Value> = args.flat_map(|v| if matches!(v, Value::Null) { vec![Value::Null] } else { v.into_items() }).collect();
+    let text = match composite(&template.to_text(), &values) {
+        Ok(text) => text,
+        // (A translated script's -f fails as PowerShell's does, with .NET's reason)
+        Err(e) if crate::value::powershell_text() => {
+            let reason = match e.as_str() {
+                _ if e.starts_with("has {") => "Index (zero based) must be greater than or equal to zero and less than the size of the argument list.",
+                "Format specifier was invalid." => "Format specifier was invalid.",
+                _ => "Input string was not in a correct format.",
+            };
+            return Err(Flow::Error(format!("Error formatting a string: {reason}.")));
+        }
+        Err(e) => return Err(Flow::Fail(format!("format: {e}"))),
+    };
     shell.emit(out, Value::Str(text));
     Ok(())
 }
@@ -182,7 +195,33 @@ pub fn composite(template: &str, values: &[Value]) -> Result<String, String> {
 const MOST_WIDTH: u64 = 1_000_000;
 
 /// A value by a .NET format: N2 (with thousands), F2, D4, X, P1, E2, or 0.00.
+/// Why .NET can't format a value with a format: a number's single letter that isn't a standard format (or D and X of
+/// a fraction), a date's single character that isn't one.
+fn bad_format(value: &Value, spec: &str) -> Option<&'static str> {
+    let mut chars = spec.chars();
+    let first = chars.next()?;
+    let rest: String = chars.collect();
+    match value {
+        Value::Date(_) => (spec.chars().count() == 1 && !"dDfFgGmMoOrRstTuUyY".contains(first)).then_some("Input string was not in a correct format."),
+        Value::Int(_) | Value::Float(_) => {
+            let standard = first.is_ascii_alphabetic() && (rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()));
+            let known = match value {
+                Value::Int(_) => "cCdDeEfFgGnNpPrRxXbB".contains(first),
+                _ => "cCeEfFgGnNpPrR".contains(first),
+            };
+            (standard && !known).then_some("Format specifier was invalid.")
+        }
+        _ => None,
+    }
+}
+
 fn format_value(value: &Value, spec: &str) -> Result<String, String> {
+    // (A translated script's format .NET can't read fails as its ToString throws)
+    if crate::value::powershell_text()
+        && let Some(reason) = bad_format(value, spec)
+    {
+        return Err(reason.into());
+    }
     match value {
         Value::Date(date) => return Ok(date.format(spec)),
         Value::Span(secs) if spec.is_empty() || spec == "c" => return Ok(crate::clock::span_text(*secs)),
@@ -242,6 +281,8 @@ fn format_value(value: &Value, spec: &str) -> Result<String, String> {
             let text = if spec.contains(',') { thousands(&text) } else { text };
             if n < 0.0 && text.chars().any(|c| c.is_ascii_digit() && c != '0') { format!("-{text}") } else { text }
         }
+        // (A custom format with no digit in it is written as it is, as .NET writes `{` for 5)
+        _ if crate::value::powershell_text() && !spec.contains(['0', '#']) => spec.to_string(),
         _ => float_text(n),
     })
 }
@@ -404,7 +445,7 @@ pub fn split(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
             Some(sep) if args.has("regex") => {
                 // (Groups the pattern captures are parts too, as PowerShell's -split gives them; with a count, at most
                 // that many parts, the last the rest)
-                let regex = super::regex(sep).map_err(|e| Flow::Fail(format!("split: {e}")))?;
+                let regex = super::regex(sep).map_err(|e| if crate::value::powershell_text() { Flow::Error(e) } else { Flow::Fail(format!("split: {e}")) })?;
                 let mut parts = Vec::new();
                 let mut start = 0;
                 for captures in regex.captures_iter(&text) {
@@ -447,6 +488,65 @@ pub fn join(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     };
     let text = items.iter().map(Value::to_text).collect::<Vec<_>>().join(&separator);
     shell.emit(out, Value::Str(text));
+    Ok(())
+}
+
+/// `out-string [--stream] [--no-newline] [--width n] [values]`: the values (or the input) as the text they're shown as, each line ending with a
+/// line end, in one text (each line on its own with --stream), as PowerShell's Out-String gives it: a translated
+/// script's objects as its tables and lists, without colors.
+pub fn out_string(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("out-string", call.args, &call.bare, &["stream", "no-newline", "width="])?;
+    let width = args.number("out-string", "width")?;
+    let items: Vec<Value> = match call.input {
+        Some(items) => items,
+        None => args.rest.clone(),
+    };
+    let mut lines = Vec::new();
+    if crate::value::powershell_text() {
+        let mut formatting = crate::ps_format::Formatting::default();
+        formatting.plain = true;
+        formatting.windows = shell.system.os() == "windows";
+        // (A row is cut at the whole width, where a screen keeps its last column free)
+        formatting.width = width.map_or_else(|| shell.screen_width(), |w| w.max(1) as usize) + 1;
+        formatting.unwrapped = true;
+        for item in &items {
+            lines.extend(formatting.lines(item));
+        }
+        if formatting.pending_blank {
+            lines.push(String::new());
+        }
+    } else {
+        for item in &items {
+            item.display_lines(&mut lines);
+        }
+    }
+    if args.has("stream") {
+        for line in lines {
+            shell.emit(out, Value::Str(line));
+        }
+    } else {
+        let end = if args.has("no-newline") { "" } else { "\n" };
+        shell.emit(out, Value::Str(lines.into_iter().map(|line| line + end).collect()));
+    }
+    Ok(())
+}
+
+/// `format-table [--list] [--property names] [--hide-headers] [values]`: the values (or the input) laid out as
+/// PowerShell's Format-Table lays them out when shown (as Format-List's with --list): one value the formatter shows
+/// as the table (or list) of them all.
+pub fn format_table(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("format-table", call.args, &call.bare, &["list", "property=", "hide-headers"])?;
+    let items: Vec<Value> = match call.input {
+        Some(items) => items,
+        None => args.rest.clone(),
+    };
+    let items: Vec<Value> = items.into_iter().flat_map(Value::into_items).filter(|v| !matches!(v, Value::Null)).collect();
+    let mut map = crate::value::Map::new();
+    map.insert("PSView", Value::from(if args.has("list") { "format-list" } else { "format-table" }));
+    map.insert("Items", Value::list(items));
+    map.insert("Property", args.value("property").cloned().unwrap_or(Value::Null));
+    map.insert("HideTableHeaders", Value::Bool(args.has("hide-headers")));
+    shell.emit(out, Value::map(map));
     Ok(())
 }
 
@@ -521,7 +621,11 @@ pub fn replace(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let text = subject.to_text();
         let replaced = match &pattern {
             Some(pattern) => {
-                let regex = super::regex_as(&from, pattern).map_err(|e| Flow::Fail(format!("replace: {e}")))?;
+                // (A translated script's -replace with a pattern .NET can't read fails as PowerShell's does)
+                let regex = super::regex_as(&from, pattern).map_err(|e| match crate::value::powershell_text() {
+                    true => Flow::Error(format!("The regular expression pattern {from} is not valid.")),
+                    false => Flow::Fail(format!("replace: {e}")),
+                })?;
                 let to = if args.has("regex") && !args.has("text") { to.clone() } else { to.replace('$', "$$") };
                 match count {
                     Some(n) => regex.replacen(&text, n, &to).map_err(|e| Flow::Fail(format!("replace: {e}")))?,
@@ -664,6 +768,10 @@ pub fn char_(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let c = match &value {
             Value::Int(n) => u32::try_from(*n).ok().and_then(char::from_u32),
             Value::Str(s) if s.chars().count() == 1 => s.chars().next(),
+            // (Text of more or less than one character isn't one, as PowerShell's [char] refuses it)
+            Value::Str(_) if crate::value::powershell_text() => {
+                return super::failed_cast("char", &value, "System.Char", "String must be exactly one character long.", "");
+            }
             other => match other.as_int() {
                 Some(n) => u32::try_from(n).ok().and_then(char::from_u32),
                 None => other.to_text().chars().next(),

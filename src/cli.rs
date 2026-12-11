@@ -40,7 +40,12 @@ pub fn action(args: &[String]) -> Action {
         let lower = arg.to_lowercase();
         match lower.as_str() {
             // PowerShell's own switches, which a program calling pwsh gives: none change what runs
-            "-noprofile" | "-nop" | "-noninteractive" | "-nologo" | "-noexit" | "--proxy-terminal" => i += 1,
+            "-noprofile" | "-nop" | "-nologo" | "-noexit" | "--proxy-terminal" => i += 1,
+            // (-NonInteractive: nothing is asked for, as PowerShell refuses Read-Host so)
+            "-noninteractive" | "-noni" => {
+                crate::shell::set_non_interactive(true);
+                i += 1;
+            }
             "-executionpolicy" | "-ep" => i += 2,
             // (PowerShell's -File: the file is PowerShell, named .ps1 or not, unless it's one of Proxy Terminal's own)
             "-file" | "-f" if i + 1 < args.len() => {
@@ -95,7 +100,7 @@ pub fn main_with(args: Vec<String>) -> i32 {
 /// What `proxsh translate` writes for a PowerShell file: its translation, marked to run with PowerShell's behaviors
 /// (`Translation::script`), or the exit code and why not.
 pub fn translated_script(file: &Path) -> Result<String, (i32, String)> {
-    let text = std::fs::read_to_string(file).map_err(|error| (2, format!("{}: {error}", file.display())))?;
+    let text = crate::shell::read_script(file).map_err(|error| (2, format!("{}: {error}", file.display())))?;
     crate::translate::powershell(&text).map(|translated| translated.script()).map_err(|refused| (1, format!("{} can't be translated: {refused}", file.display())))
 }
 

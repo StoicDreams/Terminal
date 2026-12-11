@@ -431,6 +431,8 @@ pub fn int(shell: &mut Shell, mut call: Call, out: &mut Out) -> Res<()> {
         call.args.drain(..2);
         call.bare.drain(..2.min(call.bare.len()));
     }
+    let type_name = range.map_or("System.Int64", |(_, _, type_name, _)| type_name);
+    let called = range.map_or("an Int64", |(_, _, _, called)| called);
     for value in one_value("int", call)? {
         let n = match &value {
             Value::Null => 0,
@@ -440,15 +442,16 @@ pub fn int(shell: &mut Shell, mut call: Call, out: &mut Out) -> Res<()> {
                 // (Rounded half to even, as PowerShell's [int] is; one too large for a whole number fails, as there)
                 Some(Number::Float(f)) => match round_even(f) {
                     r if (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&r) => r as i64,
-                    _ => return super::failed_conversion("int", format!("'{}' is too large for a whole number", other.to_text())),
+                    _ => return super::failed_cast("int", other, type_name, &format!("Value was either too large or too small for {called}."), format!("'{}' is too large for a whole number", other.to_text())),
                 },
-                None => return super::failed_conversion("int", format!("'{}' isn't a number", other.to_text())),
+                None => return super::failed_cast("int", other, type_name, &format!("The input string '{}' was not in a correct format.", other.to_text()), format!("'{}' isn't a number", other.to_text())),
             },
         };
         if let Some((least, most, type_name, called)) = range
             && !(least..=most).contains(&n)
         {
-            return super::failed_conversion("int", format!("Cannot convert value \"{}\" to type \"{type_name}\". Error: \"Value was either too large or too small for {called}.\"", value.to_text()));
+            let reason = format!("Value was either too large or too small for {called}.");
+            return super::failed_cast("int", &value, type_name, &reason, format!("Cannot convert value \"{}\" to type \"{type_name}\". Error: \"{reason}\"", value.to_text()));
         }
         shell.emit(out, Value::Int(n));
     }
@@ -465,7 +468,7 @@ pub fn float(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         match value.as_number() {
             Some(n) => shell.emit(out, Value::Float(n.as_f64())),
             None if matches!(value, Value::Null) => shell.emit(out, Value::Float(0.0)),
-            None => return super::failed_conversion("float", format!("'{}' isn't a number", value.to_text())),
+            None => return super::failed_cast("float", &value, "System.Double", &format!("The input string '{}' was not in a correct format.", value.to_text()), format!("'{}' isn't a number", value.to_text())),
         }
     }
     Ok(())

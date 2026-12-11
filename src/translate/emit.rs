@@ -21,18 +21,61 @@ struct FnInfo {
     by_ref: Vec<bool>,
 }
 
+/// The cmdlets that take an item piped to them as their path, when given none (Get-ChildItem's `ls` takes its input
+/// itself).
+const PIPED_PATH_CMDLETS: &[&str] = &[
+    "get-item", "gi", "test-path", "split-path", "resolve-path", "rvpa", "copy-item", "cpi", "copy", "cp", "move-item", "mi",
+    "move", "mv", "rename-item", "ren", "rni", "remove-item", "ri", "rm", "del", "erase", "rmdir", "rd", "join-path",
+    "get-filehash", "set-location", "cd", "sl", "chdir", "push-location", "pushd", "get-content", "gc", "cat", "type",
+    "set-content", "sc", "add-content", "ac", "clear-content", "clc", "get-itemproperty", "gp", "invoke-item", "ii",
+    "unblock-file", "import-powershelldatafile",
+];
+
+/// Whether a path cmdlet's arguments give it a path: -Path or -LiteralPath, or a value that isn't a named parameter's.
+fn gives_path(args: &[Arg]) -> bool {
+    const SWITCHES: &[&str] = &[
+        "recurse", "force", "container", "passthru", "leaf", "parent", "isabsolute", "qualifier", "noqualifier", "resolve",
+        "relative", "raw", "wait", "nonewline", "asbytestream", "confirm", "whatif", "verbose", "debug", "isvalid",
+        "extension", "leafbase", "file", "directory", "hidden", "readonly", "system", "name",
+    ];
+    let mut takes_value = false;
+    for arg in args {
+        match arg {
+            Arg::Param(name, attached) => {
+                let lower = name.to_lowercase();
+                if matches!(lower.as_str(), "path" | "literalpath" | "pspath" | "lp") {
+                    return true;
+                }
+                takes_value = attached.is_none() && !SWITCHES.contains(&lower.as_str());
+            }
+            Arg::Value(_) if takes_value => takes_value = false,
+            Arg::Value(_) => return true,
+        }
+    }
+    false
+}
+
 pub struct Emitter {
     pub problems: Vec<(usize, String)>,
+    /// Whether a statement that can't be translated becomes one that fails when it runs (with what isn't translated),
+    /// so the rest of the script still runs, as PowerShell runs a script up to a command it can't find
+    lenient: bool,
     /// Arguments past a cmdlet's positional parameters, with the line and what's said if its translation never reads
     /// them: PowerShell refuses such an argument, where they were dropped.
     leftovers: Vec<(Rc<std::cell::Cell<bool>>, usize, String)>,
     pub scripts: Vec<String>,
     functions: HashMap<String, FnInfo>,
+    /// The script's classes, by their name in small letters
+    classes: HashMap<String, String>,
+    /// In a class's method, whose output is only what it returns
+    in_method: bool,
     line: usize,
     /// In a Where-Object or ForEach-Object block: `$_` is `$it`
     it: bool,
     /// In a catch block: `$_` is `$error`
     catch: bool,
+    /// In a trap's body, whose `$_` is the error's own reason (a .NET method's, not PowerShell's wrapping of it)
+    trapping: bool,
     indent: usize,
     /// A cmdlet's -WhatIf, when set by a value: its condition, for the command to be only described when it holds
     whatif: Option<String>,
@@ -60,6 +103,9 @@ pub struct Emitter {
     aliases: HashMap<String, String>,
     /// While a job's script block is written: the `$using:` variables it reads from the script starting it
     usings: Option<Vec<Var>>,
+    /// The command being written's arguments that are values joined by commas, as written, by their place: a program
+    /// is given each as it is, as PowerShell gives it (`Command.verbatim`)
+    verbatim: Vec<(usize, String)>,
     /// The script makes a Pester configuration (or runs Pester), whose settings it may set
     #[cfg(feature = "pester")]
     pester_configs: bool,
@@ -178,6 +224,12 @@ fn bare_safe(text: &str) -> bool {
         && text.chars().all(|c| !c.is_whitespace() && c != MARK && !";|&<>(){}'\"$`\\".contains(c))
 }
 
+/// Whether a method's target could be `$null` as the script runs, so calling a method on it is checked: a literal, a
+/// list or map made there and a method's result can't be.
+pub(super) fn may_be_null(target: &Expr) -> bool {
+    !matches!(target, Expr::Str { .. } | Expr::Int(_) | Expr::Float(_) | Expr::Array(_) | Expr::SubArray(_) | Expr::Hash { .. } | Expr::Invoke(..) | Expr::ScriptBlock(_))
+}
+
 /// Whether a program's name can be written as it is after `^`, where true, false and null are names like any other.
 fn bare_safe_after_caret(text: &str) -> bool {
     matches!(text, "true" | "false" | "null") || bare_safe(text)
@@ -241,6 +293,12 @@ fn literal_text(expr: &Expr) -> Option<String> {
 }
 
 /// Text Proxy Terminal reads as a number: digits, maybe with a sign, a point and an exponent.
+/// An expression's text as one argument of a command: a list or a number in parentheses, so it isn't read as words or
+/// a flag.
+pub(super) fn as_arg(text: &str) -> String {
+    if text.starts_with('[') || number_like(text) { format!("({text})") } else { text.to_string() }
+}
+
 fn number_like(text: &str) -> bool {
     text.parse::<f64>().is_ok() && text.chars().any(|c| c.is_ascii_digit())
 }
@@ -292,12 +350,16 @@ impl Emitter {
     pub fn new() -> Self {
         Self {
             problems: Vec::new(),
+            lenient: false,
             leftovers: Vec::new(),
             scripts: Vec::new(),
             functions: HashMap::new(),
+            classes: HashMap::new(),
+            in_method: false,
             line: 0,
             it: false,
             catch: false,
+            trapping: false,
             indent: 0,
             whatif: None,
             types: HashMap::new(),
@@ -312,6 +374,7 @@ impl Emitter {
             enumerate: false,
             aliases: HashMap::new(),
             usings: None,
+            verbatim: Vec::new(),
             #[cfg(feature = "pester")]
             pester_configs: false,
         }
@@ -373,6 +436,7 @@ impl Emitter {
         });
         let handler_block = Block { stmts: trap.stmts.iter().filter(|s| !matches!(s.kind, K::Break | K::Continue)).cloned().collect() };
         let was = std::mem::replace(&mut self.catch, true);
+        let was_trapping = std::mem::replace(&mut self.trapping, true);
         let it = std::mem::replace(&mut self.it, false);
         let then = match ends {
             Some("break") => Some("throw $error".to_string()),
@@ -380,7 +444,12 @@ impl Emitter {
             None => Some("eprint -c red $error".to_string()),
         };
         let switch = self.switch_var.take();
-        let handler = self.braces_then(&handler_block, then);
+        let mut handler = self.braces_then(&handler_block, then);
+        // (A trap's $_ is the error's own reason: a .NET method's exception without PowerShell's wrapping)
+        if handler.contains("$trap_error") {
+            handler = handler.replacen("{\n", &format!("{{\n{}    let trap_error = (dotnet-inner $error)\n", self.pad()), 1);
+        }
+        self.trapping = was_trapping;
         self.catch = was;
         self.it = it;
         self.switch_var = switch;
@@ -408,6 +477,9 @@ impl Emitter {
     fn collect_functions(&mut self, block: &Block) {
         for stmt in &block.stmts {
             match &stmt.kind {
+                K::Class(class) => {
+                    self.classes.insert(class.name.to_lowercase(), class.name.clone());
+                }
                 K::Function { name, params, body } => {
                     let by_ref = params.iter().map(|p| passed_by_ref(p, body)).collect();
                     self.functions.insert(name.to_lowercase(), FnInfo { name: function_name(name), params: params.clone(), by_ref });
@@ -462,17 +534,112 @@ impl Emitter {
         parts.join("; ")
     }
 
+    /// An emitter that turns each statement it can't translate into one that fails when it runs (see `lenient`).
+    pub fn lenient() -> Emitter {
+        Emitter { lenient: true, ..Emitter::new() }
+    }
+
     fn stmt(&mut self, stmt: &S) -> String {
+        let before = self.problems.len();
+        let text = self.stmt_kind(stmt);
+        // (The innermost statement with the problem fails, so its block's other statements still run)
+        match self.put_off(before, stmt.line) {
+            Some(failure) => format!("throw {failure}"),
+            None => text,
+        }
+    }
+
+    /// The class a type names, when the script has it.
+    fn class_of(&self, ty: &str) -> Option<String> {
+        self.classes.get(&ty.to_lowercase()).cloned()
+    }
+
+    /// The variable holding a class's static property.
+    fn class_prop(&self, ty: &str, name: &str) -> String {
+        format!("ps_class_{}_{}", function_name(&ty.to_lowercase()), function_name(&name.to_lowercase())).replace('-', "_")
+    }
+
+    /// The function a class's static method is.
+    fn class_method(&self, ty: &str, name: &str) -> String {
+        format!("ps_class_{}_{}", function_name(&ty.to_lowercase()), function_name(&name.to_lowercase()))
+    }
+
+    /// A class whose properties and methods are all static: each property the script's own variable, each method a
+    /// function putting out only what it returns.
+    fn class(&mut self, class: &Class) -> String {
+        if class.instance {
+            self.problem(format!("the class {} (only a class whose properties and methods are all static is)", class.name));
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for prop in &class.props {
+            let value = match &prop.default {
+                Some(e) => {
+                    let text = self.expr(e).wrapped();
+                    match prop.ty.as_deref().map(str::to_lowercase).as_deref() {
+                        Some("string") => format!("(str {text})"),
+                        _ => text,
+                    }
+                }
+                None => "null".into(),
+            };
+            lines.push(format!("global {} = {value}", self.class_prop(&class.name, &prop.name)));
+        }
+        for method in &class.methods {
+            let params = self.params(&method.params);
+            let was = std::mem::replace(&mut self.in_method, true);
+            let it = std::mem::replace(&mut self.it, false);
+            let catch = std::mem::replace(&mut self.catch, false);
+            let body = self.function_body(&method.params, &method.body);
+            self.in_method = was;
+            self.it = it;
+            self.catch = catch;
+            lines.push(format!("fn {}({params}) {body}", self.class_method(&class.name, &method.name)));
+        }
+        lines.join(&format!("\n{}", self.pad()))
+    }
+
+    /// When the emitter is lenient, the problems found since there were `before`, taken to fail where they're
+    /// reached instead: the text that the failure throws. The error names the statement's line itself, so another
+    /// line is named only for a problem on it.
+    fn put_off(&mut self, before: usize, line: usize) -> Option<String> {
+        if !self.lenient || self.problems.len() == before {
+            return None;
+        }
+        let found: Vec<(usize, String)> = self.problems.drain(before..).collect();
+        let what: Vec<String> = found
+            .iter()
+            .map(|(at, what)| if *at == line || *at == 0 { format!("{what} isn't translated") } else { format!("line {at}: {what} isn't translated") })
+            .collect();
+        Some(quote(&format!("proxsh can't run this: {}", what.join("; "))))
+    }
+
+    fn stmt_kind(&mut self, stmt: &S) -> String {
         if stmt.line > 0 {
             self.line = stmt.line;
         }
         match &stmt.kind {
+            // (A class's method puts out only what it returns: its other statements' output is dropped)
+            K::Chain(chain) if self.in_method => {
+                let text = self.chain_stmt(chain);
+                // (A statement that sets a variable puts nothing out)
+                let sets = ["let ", "global ", "script ", "var-", "ref-set "].iter().any(|p| text.starts_with(p));
+                if text.is_empty() || sets { text } else { format!("{text} | ignore") }
+            }
             K::Chain(chain) => self.chain_stmt(chain),
+            K::Class(class) => self.class(class),
             K::Assign { target, op, value } => self.assign(target, op, value),
             K::If { clauses, otherwise } => {
                 let mut text = String::new();
                 for (i, (cond, body)) in clauses.iter().enumerate() {
-                    let cond = self.condition(cond);
+                    // (An elseif's condition that isn't translated fails only when it's reached)
+                    let before = self.problems.len();
+                    let mut cond = self.condition(cond);
+                    if i > 0
+                        && let Some(failure) = self.put_off(before, stmt.line)
+                    {
+                        cond = format!("(throw {failure})");
+                    }
                     let body = self.braces(body);
                     if i > 0 {
                         text.push_str(" else ");
@@ -690,6 +857,14 @@ impl Emitter {
             return format!("{{\n{pad}{first}\n{pad}try {inner} finally {{ {} }}\n{}}}", writes.join("; "), self.pad());
         }
         if begin.is_none() && process.is_none() && end.is_none() {
+            // (A parameter taking the pipeline holds what was piped, its last item, in a function with no process
+            // block, as PowerShell binds it: 2026-12-11, `$obj | Get-KeyValues` ran with its parameter empty)
+            let piped: Vec<String> = params.iter().filter(|p| p.pipeline).map(|p| format!("if $input {{ let {} = ($input | last) }}", self.var_name(&p.name))).collect();
+            let casts = match (piped.is_empty(), casts) {
+                (true, casts) => casts,
+                (false, Some(casts)) => Some(format!("{}; {casts}", piped.join("; "))),
+                (false, None) => Some(piped.join("; ")),
+            };
             return self.braces_then_first(body, casts);
         }
         self.phases(params, casts, begin, process, end)
@@ -749,6 +924,15 @@ impl Emitter {
     /// a number. A [ref] parameter is noted, for its .Value. One line, or none when no parameter needs it.
     fn param_casts(&mut self, params: &[Param]) -> Option<String> {
         let mut lines = Vec::new();
+        // (A mandatory parameter given nothing stops it before it starts, as PowerShell does when it can't ask for it,
+        // naming each one missing; one bound from the pipeline is given its value later)
+        let mandatory: Vec<String> = params.iter().filter(|p| p.mandatory && !p.pipeline).map(|p| quote(&p.name)).collect();
+        if !mandatory.is_empty() {
+            lines.push(format!(
+                "let ps_missing = ([{}] | where {{ !($it ini (dotnet-target $psbound)) }}); if $ps_missing {{ throw (\"Cannot process command because of one or more missing mandatory parameters: \" + ($ps_missing | join \" \") + \".\") }}",
+                mandatory.join(", ")
+            ));
+        }
         for param in params {
             let Some(ty) = &param.ty else { continue };
             let name = self.var_name(&param.name);
@@ -892,6 +1076,24 @@ impl Emitter {
         if op == "%=" || op == "??=" {
             self.problem(format!("the {op} assignment"));
             return String::new();
+        }
+        // ($Host.UI.RawUI.WindowTitle = ...: the window's title)
+        if op == "="
+            && is_host_raw_ui(target, "WindowTitle")
+        {
+            let value = self.value(value);
+            return format!("ps-host --title (str {value})");
+        }
+        // (A class's static property: the script's own, set from anywhere)
+        if let Expr::Static(ty, name) = target
+            && self.class_of(ty).is_some()
+        {
+            let var = self.class_prop(ty, name);
+            let value = self.value(value);
+            return match op {
+                "=" => format!("global {var} = {value}"),
+                _ => format!("global {var} = ${var} {} {value}", &op[..1]),
+            };
         }
         let proxy_op = match op {
             "=" => "=",
@@ -1038,7 +1240,7 @@ impl Emitter {
                 }
                 Some(self.var_name(&var.name))
             }
-            Expr::Member(inner, name) if !name.chars().all(|c| c.is_alphanumeric() || c == '_') => Some(format!("{}[{}]", self.target(inner)?, quote(name))),
+            Expr::Member(inner, name) if !is_word(name) => Some(format!("{}[{}]", self.target(inner)?, quote(name))),
             Expr::Member(inner, name) => Some(format!("{}.{}", self.target(inner)?, member_name(name))),
             Expr::Index(inner, index) => {
                 let base = self.target(inner)?;
@@ -1055,7 +1257,7 @@ impl Emitter {
         match target {
             Expr::Member(inner, name) => {
                 let (var, mut keys) = self.target_keys(inner)?;
-                let name = if name.chars().all(|c| c.is_alphanumeric() || c == '_') { member_name(name) } else { name.clone() };
+                let name = if is_word(name) { member_name(name) } else { name.clone() };
                 keys.push(quote(&name));
                 Some((var, keys))
             }
@@ -1071,6 +1273,13 @@ impl Emitter {
 
     /// What an assignment's right side is in Proxy Terminal.
     fn value(&mut self, value: &Value) -> String {
+        let in_method = std::mem::replace(&mut self.in_method, false);
+        let text = self.value_of(value);
+        self.in_method = in_method;
+        text
+    }
+
+    fn value_of(&mut self, value: &Value) -> String {
         match value {
             Value::Chain(chain) => self.value_chain(chain),
             Value::Stmt(stmt) => {
@@ -1126,6 +1335,13 @@ impl Emitter {
         if chain.rest.is_empty() && chain.first.elements.len() == 1 {
             match &chain.first.elements[0] {
                 Element::Expr(Expr::Postfix(target, op), r) | Element::Expr(Expr::Unary(op, target), r) if r.is_empty() && (op == "++" || op == "--") => {
+                    // (A class's static property: the script's own)
+                    if let Expr::Static(ty, name) = target.as_ref()
+                        && self.class_of(ty).is_some()
+                    {
+                        let var = self.class_prop(ty, name);
+                        return format!("global {var} = ${var} {} 1", &op[..1]);
+                    }
                     return match self.target(target) {
                         Some(path) => format!("let {path} {} 1", if op == "++" { "+=" } else { "-=" }),
                         None => {
@@ -1181,6 +1397,7 @@ impl Emitter {
             && let Some(path) = self.target(target)
         {
             match method.to_lowercase().as_str() {
+                what @ ("start" | "stop" | "restart" | "reset") if self.kind_of(target) == Some(dotnet::Kind::Stopwatch) => return format!("stopwatch {what} ${path}"),
                 "start" if self.kind_of(target) == Some(dotnet::Kind::Listener) => return format!("let {path}.LocalEndpoint = {{Port: (if ${path}.Port == 0 {{ free-port }} else {{ ${path}.Port }})}}"),
                 "stop" if self.kind_of(target) == Some(dotnet::Kind::Listener) => return String::new(),
                 "save" if self.kind_of(target) == Some(dotnet::Kind::Shortcut) => return format!("shortcut ${path}"),
@@ -1258,8 +1475,8 @@ impl Emitter {
                         let target = r.target.as_ref().map(|t| self.redirect_target(t)).unwrap_or_default();
                         match r.op.as_str() {
                             ">" | "1>" if target == "/dev/null" => stages.push("ignore".into()),
-                            ">" | "1>" => stages.push(format!("save {target}")),
-                            ">>" | "1>>" => stages.push(format!("save -a {target}")),
+                            ">" | "1>" => stages.push(format!("save --format {target}")),
+                            ">>" | "1>>" => stages.push(format!("save --format -a {target}")),
                             _ => {}
                         }
                     }
@@ -1467,7 +1684,7 @@ impl Emitter {
                 if let Some(path) = literal_text(expr)
                     && bare_safe(&path)
                 {
-                    return Some(vec![self.named_command(&path, &command.args, &redirects)]);
+                    return Some(vec![{ self.verbatim = command.verbatim.clone(); self.named_command(&path, &command.args, &redirects) }]);
                 }
                 // (`& { }` runs the block in a scope of its own, its arguments bound to its parameters: as a function)
                 if let Expr::ScriptBlock(block) = expr {
@@ -1499,14 +1716,36 @@ impl Emitter {
         self.stop_command = false;
         // (A function the script defines comes first, even named as a cmdlet is)
         if self.functions.contains_key(&lower) {
-            return Some(vec![self.named_command(&name, &command.args, &redirects)]);
+            return Some(vec![{ self.verbatim = command.verbatim.clone(); self.named_command(&name, &command.args, &redirects) }]);
         }
         // (An alias the script made is the command it names)
         if let Some(target) = self.aliases.remove(&lower) {
-            let named = Command { call: Call::Name(target.clone()), args: command.args.clone(), redirects: command.redirects.clone() };
+            let named = Command { call: Call::Name(target.clone()), args: command.args.clone(), redirects: command.redirects.clone(), verbatim: command.verbatim.clone() };
             let stages = self.command(&named, first);
             self.aliases.insert(lower, target);
             return stages;
+        }
+        // (A path cmdlet given no path after '|' takes each item piped to it as its path, as PowerShell binds it)
+        if !first
+            && PIPED_PATH_CMDLETS.contains(&lower.as_str())
+            && !gives_path(&command.args)
+        {
+            // (Run for each item as a command of its own, with the item as its path: its -WhatIf and -ErrorAction Stop
+            // as they are for one)
+            let mut args = vec![Arg::Value(Expr::Var(Var { name: "_".into(), scope: None }))];
+            args.extend(command.args.iter().cloned());
+            let each = Command { call: command.call.clone(), args, redirects: command.redirects.clone(), verbatim: command.verbatim.clone() };
+            let it = std::mem::replace(&mut self.it, true);
+            let first_stage = std::mem::replace(&mut self.first_stage, true);
+            let piped_on = std::mem::replace(&mut self.piped_on, false);
+            let stages = self.command(&each, true);
+            self.it = it;
+            self.first_stage = first_stage;
+            self.piped_on = piped_on;
+            return Some(match stages {
+                Some(list) if !list.is_empty() => vec![format!("each {{ {} }}", list.join(" | "))],
+                other => other.unwrap_or_default(),
+            });
         }
         if let Some(mut stages) = self.cmdlet(&lower, &command.args, &redirects) {
             // (-ErrorAction Stop: its failure stops the script, where a catch takes it; after '|', the pipeline it's in
@@ -1539,11 +1778,13 @@ impl Emitter {
             }
             return stages;
         }
-        Some(vec![self.named_command(&name, &command.args, &redirects)])
+        Some(vec![{ self.verbatim = command.verbatim.clone(); self.named_command(&name, &command.args, &redirects) }])
     }
 
     /// A function, script or program by name.
     fn named_command(&mut self, name: &str, args: &[Arg], redirects: &str) -> String {
+        // (Taken first, so a command written inside an argument doesn't see this one's)
+        let verbatim = std::mem::take(&mut self.verbatim);
         let lower = name.to_lowercase();
         if let Some(info) = self.functions.get(&lower).cloned() {
             let args = self.function_args(args, &info);
@@ -1565,7 +1806,7 @@ impl Emitter {
             return String::new();
         }
         // (A module's or the host's command is PowerShell's, given numbers as numbers; a program is given words)
-        let args = self.native_args(args, is_cmdlet_name(name));
+        let args = if is_cmdlet_name(name) { self.native_args(args, true) } else { self.program_args(args, &verbatim) };
         let forced = if BUILTIN_NAMES.contains(&lower.as_str()) { "^" } else { "" };
         // (After ^ a name is a program's whatever it is, so true and false are written as they are: quoted, `^run
         // "false"` ran a program named run)
@@ -1641,6 +1882,25 @@ impl Emitter {
         text
     }
 
+    /// Arguments as a program is given them (`native_args`), but values joined by commas (`verbatim`, by place) as
+    /// they were written, which is what PowerShell gives a program: `--reporter=list,json` one argument, not two, and
+    /// `$a,$b` as it is, not read. Text with spaces in it (`a, b`) is its words, one argument each.
+    fn program_args(&mut self, args: &[Arg], verbatim: &[(usize, String)]) -> String {
+        let mut text = String::new();
+        for (at, arg) in args.iter().enumerate() {
+            match verbatim.iter().find(|(i, _)| *i == at) {
+                Some((_, written)) => {
+                    for word in written.split_whitespace() {
+                        text.push(' ');
+                        text.push_str(&if bare_safe(word) { word.to_string() } else { quote(word) });
+                    }
+                }
+                None => text.push_str(&self.native_args(std::slice::from_ref(arg), false)),
+            }
+        }
+        text
+    }
+
     fn function_args(&mut self, args: &[Arg], info: &FnInfo) -> String {
         let mut text = String::new();
         // (A variable given to a parameter the function changes is passed by reference, so the change is seen here,
@@ -1670,8 +1930,16 @@ impl Emitter {
             match &args[i] {
                 Arg::Param(name, value) => {
                     let known = info.params.iter().position(|p| p.name.to_lowercase().starts_with(&name.to_lowercase()));
+                    // (A name no parameter has goes to $args as its text, `-name:` when written with its value, as
+                    // PowerShell gives a function's arguments)
                     let Some(at) = known else {
-                        self.problem(format!("{}'s -{name}", info.name));
+                        match value {
+                            Some(v) => {
+                                let v = self.value_word(v);
+                                text.push_str(&format!("{} {v}", quote(&format!("-{name}:"))));
+                            }
+                            None => text.push_str(&quote(&format!("-{name}"))),
+                        }
                         i += 1;
                         continue;
                     };
@@ -1747,7 +2015,8 @@ impl Emitter {
                 let b = self.bind("Pop-Location", args, &[p(&["StackName"])], &[]);
                 one(format!("popd{}{redirects}", quiet(&b)))
             }
-            "get-location" | "pwd" | "gl" => one(format!("pwd{redirects}")),
+            // (PowerShell's PathInfo, shown as a table of its Path and written as its path in text)
+            "get-location" | "pwd" | "gl" => one(format!("pwd --ps{redirects}")),
             "write-host" => {
                 let b = self.bind(
                     "Write-Host",
@@ -1807,7 +2076,35 @@ impl Emitter {
                 // (A failure of its own: it stops the script when $ErrorActionPreference is Stop, as Write-Error does)
                 one(format!("error {message}{}{redirects}", quiet(&b)))
             }
-            "write-verbose" | "write-debug" | "write-progress" | "set-strictmode" | "out-default" | "format-table" | "format-list" | "format-wide" | "ft" | "fl" => Some(None),
+            "write-verbose" | "write-debug" | "write-progress" | "set-strictmode" | "out-default" | "format-wide" => Some(None),
+            // (Laid out as PowerShell lays out a table or list it was given all of)
+            "format-table" | "ft" | "format-list" | "fl" => {
+                let list = matches!(lower, "format-list" | "fl");
+                let b = self.bind(
+                    if list { "Format-List" } else { "Format-Table" },
+                    args,
+                    &[p(&["Property"]), sw(&["AutoSize"]), sw(&["HideTableHeaders"]), sw(&["Wrap"]), p(&["InputObject"]), p(&["GroupBy"]), sw(&["Force"])],
+                    &["Property"],
+                );
+                if b.has("GroupBy") {
+                    self.problem(format!("{} -GroupBy", if list { "Format-List" } else { "Format-Table" }));
+                }
+                let mut text = String::from(if list { "format-table --list" } else { "format-table" });
+                if let Some(property) = b.get("Property").cloned() {
+                    // (A property named by a block or a calculated one isn't a name)
+                    if matches!(property, Expr::ScriptBlock(_) | Expr::Hash { .. }) || matches!(&property, Expr::Array(items) if items.iter().any(|i| matches!(i, Expr::ScriptBlock(_) | Expr::Hash { .. }))) {
+                        self.problem("a calculated property given to Format-Table or Format-List");
+                    }
+                    text.push_str(&format!(" --property {}", self.word(&property)));
+                }
+                if b.has("HideTableHeaders") {
+                    text.push_str(" --hide-headers");
+                }
+                if let Some(value) = b.get("InputObject").cloned() {
+                    text.push_str(&format!(" {}", self.word(&value)));
+                }
+                one(format!("{text}{redirects}"))
+            }
             "write-information" => {
                 // (Information is shown only when asked for, with -InformationAction Continue: PowerShell's
                 // $InformationPreference keeps it quiet)
@@ -1865,7 +2162,7 @@ impl Emitter {
                     &[p(file_param), p(&["LiteralPath"]), p(&["Value", "InputObject"]), sw(&["NoNewline"]), sw(&["Append"]), sw(&["Force"]), p(&["Width"])],
                     &[file_param[0], "Value"],
                 );
-                let mut text = String::from("save");
+                let mut text = String::from(if lower == "out-file" { "save --format" } else { "save" });
                 if lower.starts_with("add") || lower == "ac" || b.has("Append") {
                     text.push_str(" -a");
                 }
@@ -1893,7 +2190,7 @@ impl Emitter {
                 let mut parts: Vec<Expr> = ["Path", "ChildPath", "AdditionalChildPath"].iter().filter_map(|k| b.get(k).cloned()).collect();
                 parts.extend(b.rest().iter().cloned());
                 let words: Vec<String> = parts.iter().map(|e| self.text_word(e)).collect();
-                one(format!("join-path {}{redirects}", words.join(" ")))
+                one(format!("join-path --ps {}{redirects}", words.join(" ")))
             }
             "split-path" => {
                 let b = self.bind(
@@ -1916,7 +2213,7 @@ impl Emitter {
                 } else if b.has("Extension") {
                     "basename --ext"
                 } else {
-                    "dirname"
+                    "dirname --ps"
                 };
                 one(format!("{command} {path}{redirects}"))
             }
@@ -2333,7 +2630,7 @@ impl Emitter {
                 match b.get("Property").cloned() {
                     Some(Expr::ScriptBlock(block)) => stages.push(format!("each {}", self.it_block(&block))),
                     Some(property) => match literal_text(&property) {
-                        Some(name) if name.chars().all(|c| c.is_alphanumeric() || c == '_') => stages.push(format!("each {{ $it.{} }}", member_name(&name))),
+                        Some(name) if is_word(&name) => stages.push(format!("each {{ $it.{} }}", member_name(&name))),
                         Some(name) => stages.push(format!("each {{ $it[{}] }}", quote(&name))),
                         None => {
                             self.problem("Join-String -Property given as a variable");
@@ -2461,7 +2758,14 @@ impl Emitter {
             }
             "clear-host" | "cls" | "clear" => one("clear".into()),
             "out-null" => one("ignore".into()),
-            "out-string" => one("join \"\\n\"".into()),
+            "out-string" | "oss" => {
+                let b = self.bind("Out-String", args, &[sw(&["Stream"]), p(&["Width"]), p(&["InputObject"]), sw(&["NoNewline"])], &[]);
+                let stream = if b.has("Stream") { " --stream" } else { "" };
+                let value = b.get("InputObject").cloned().map(|e| format!(" {}", self.word(&e))).unwrap_or_default();
+                let no_newline = if b.has("NoNewline") { " --no-newline" } else { "" };
+                let width = b.get("Width").cloned().map(|w| format!(" --width {}", self.word(&w))).unwrap_or_default();
+                one(format!("out-string{stream}{no_newline}{width}{value}"))
+            }
             "out-host" | "oh" => one("each { print $it }".into()),
             _ => self.more_cmdlet(lower, args, redirects),
         }
@@ -2512,7 +2816,7 @@ impl Emitter {
             self.problem("Where-Object without a block or a property");
             return None;
         };
-        let field = if property.chars().all(|c| c.is_alphanumeric() || c == '_') { format!("$it.{}", member_name(&property)) } else { format!("$it[{}]", quote(&property)) };
+        let field = if is_word(&property) { format!("$it.{}", member_name(&property)) } else { format!("$it[{}]", quote(&property)) };
         let text = match (op, value) {
             (Some(op), Some(value)) => {
                 let field_expr = Expr::Member(Box::new(Expr::Var(Var { name: "_".into(), scope: None })), property.clone());
@@ -2707,6 +3011,7 @@ impl Emitter {
         }
         match lower.as_str() {
             "_" | "psitem" if !self.it && self.switch_var.is_some() => VarRef::Name(self.switch_var.clone().unwrap_or_default()),
+            "_" | "psitem" if self.catch && self.trapping && !self.it => VarRef::Name("trap_error".into()),
             "_" | "psitem" if self.catch && !self.it => VarRef::Name("error".into()),
             "_" | "psitem" => {
                 if !self.it {
@@ -2722,7 +3027,7 @@ impl Emitter {
             "psscriptroot" => VarRef::Name("scriptdir".into()),
             "pscommandpath" => VarRef::Name("scriptpath".into()),
             "home" => VarRef::Name("HOME".into()),
-            "pwd" => VarRef::Expr("pwd".into()),
+            "pwd" => VarRef::Expr("(pwd --ps)".into()),
             "iswindows" => VarRef::Expr("$os == \"windows\"".into()),
             "islinux" => VarRef::Expr("$os == \"linux\"".into()),
             "ismacos" => VarRef::Expr("$os == \"macos\"".into()),
@@ -2736,7 +3041,8 @@ impl Emitter {
             // ($switch is the switch's enumerator only in a switch: elsewhere a variable like any, as a Pester test's
             // -ForEach item's Switch key makes it, 2026-12-10)
             "switch" if self.switch_var.is_none() => VarRef::Name(self.var_name(&var.name)),
-            "erroractionpreference" | "host" | "executioncontext" | "error" | "$" | "^" | "pshome" | "profile" | "shellid" | "stacktrace" | "myinvocation" | "this" | "sender" | "event" | "foreach" | "switch" | "nestedpromptlevel" | "pscmdlet" => {
+            "host" => VarRef::Expr("(ps-host)".into()),
+            "erroractionpreference" | "executioncontext" | "error" | "$" | "^" | "pshome" | "profile" | "shellid" | "stacktrace" | "myinvocation" | "this" | "sender" | "event" | "foreach" | "switch" | "nestedpromptlevel" | "pscmdlet" => {
                 self.problem(format!("${}", var.name));
                 VarRef::Name(lower)
             }
@@ -2747,6 +3053,14 @@ impl Emitter {
     // Expressions
 
     fn expr(&mut self, expr: &Expr) -> Ex {
+        // (A value's statements, `$( )` and blocks, put out what they put out, in a class's method too)
+        let in_method = std::mem::replace(&mut self.in_method, false);
+        let ex = self.expr_of(expr);
+        self.in_method = in_method;
+        ex
+    }
+
+    fn expr_of(&mut self, expr: &Expr) -> Ex {
         match expr {
             Expr::Int(n) => Ex::atom(n.to_string()),
             Expr::Float(f) => Ex::atom(number_text(*f)),
@@ -2847,8 +3161,13 @@ impl Emitter {
             }
             Expr::ScriptBlock(block) => Ex::atom(self.block_value(block)),
             Expr::Member(target, name) => self.member(target, name),
+            Expr::Static(ty, name) if self.class_of(ty).is_some() => Ex::atom(format!("${}", self.class_prop(ty, name))),
             Expr::Static(ty, name) => self.static_member(ty, name),
             Expr::Invoke(target, method, args) => self.method(target, method, args),
+            Expr::StaticInvoke(ty, method, args) if self.class_of(ty).is_some() => {
+                let words: String = args.iter().map(|a| format!(" {}", self.value_word(a))).collect();
+                Ex::atom(format!("({}{words})", self.class_method(ty, method)))
+            }
             Expr::StaticInvoke(ty, method, args) => self.static_method(ty, method, args),
             Expr::Index(target, index) => {
                 let target = self.expr(target);
@@ -2877,8 +3196,31 @@ impl Emitter {
                     let inner = self.word(inner);
                     Ex::atom(format!("(bits not {inner})"))
                 }
+                // (`$a[++$i]`: the variable stepped, its value after as the value)
+                "++" | "--" => match self.target(inner) {
+                    Some(path) => {
+                        let value = self.expr(inner).wrapped();
+                        Ex::atom(format!("(let {path} {} 1; {value})", if op == "++" { "+=" } else { "-=" }))
+                    }
+                    None => {
+                        self.problem(format!("{op} on something other than a variable"));
+                        Ex::atom("null")
+                    }
+                },
                 other => {
                     self.problem(format!("the {other} operator in an expression"));
+                    Ex::atom("null")
+                }
+            },
+            // (`$a[$i++]`: the variable stepped, its value before as the value)
+            Expr::Postfix(target, op) if op == "++" || op == "--" => match self.target(target) {
+                Some(path) => {
+                    let was = self.made_name("was");
+                    let value = self.expr(target).wrapped();
+                    Ex::atom(format!("(let {was} = {value}; let {path} {} 1; ${was})", if op == "++" { "+=" } else { "-=" }))
+                }
+                None => {
+                    self.problem(format!("{op} on something other than a variable"));
                     Ex::atom("null")
                 }
             },
@@ -3086,7 +3428,8 @@ impl Emitter {
                     Expr::Array(items) => items.clone(),
                     other => vec![other.clone()],
                 };
-                let words: Vec<String> = values.iter().map(|v| self.word(v)).collect();
+                // (A number given as one, so a format .NET can't read with it fails as there)
+                let words: Vec<String> = values.iter().map(|v| as_arg(&self.word(v))).collect();
                 Ex::atom(format!("(format {template} {})", words.join(" ")))
             }
             "+" | "-" | "*" | "/" | "%" => {
@@ -3193,6 +3536,14 @@ impl Emitter {
         {
             return Ex::atom("$scriptpath");
         }
+        // An object's properties, each with its Name and Value: $x.psobject.Properties
+        if lower == "properties"
+            && let Expr::Member(inner, middle) = target
+            && middle.eq_ignore_ascii_case("psobject")
+        {
+            let base = self.expr(inner).wrapped();
+            return Ex::atom(format!("(entries {base})"));
+        }
         // A failed web request's status in catch: $_.Exception.Response.StatusCode (and its .value__)
         let status_of = |e: &Expr| {
             matches!(e, Expr::Member(response, r) if r.eq_ignore_ascii_case("Response")
@@ -3209,7 +3560,7 @@ impl Emitter {
         }
         // An error's message in catch
         if self.catch && !self.it && matches!(target, Expr::Var(v) if v.name == "_" || v.name.eq_ignore_ascii_case("PSItem")) && matches!(lower.as_str(), "exception" | "message" | "errordetails") {
-            return Ex::atom("$error");
+            return Ex::atom(if self.trapping { "$trap_error" } else { "$error" });
         }
         if let Expr::Member(inner, middle) = target
             && self.catch
@@ -3217,7 +3568,7 @@ impl Emitter {
             && matches!(inner.as_ref(), Expr::Var(v) if v.name == "_" || v.name.eq_ignore_ascii_case("PSItem"))
             && (middle.eq_ignore_ascii_case("Exception") || middle.eq_ignore_ascii_case("ErrorDetails"))
         {
-            return Ex::atom("$error");
+            return Ex::atom(if self.trapping { "$trap_error" } else { "$error" });
         }
         // A folder's parent: .Parent.FullName and .Parent.Name (and a file's folder's, .Directory's)
         if let Expr::Member(inner, middle) = target
@@ -3232,9 +3583,12 @@ impl Emitter {
                 _ => Ex::atom(format!("(stat {base}.dir).{}", member_name(name))),
             };
         }
-        // Paths given as objects: (Resolve-Path x).Path, (Get-Location).Path, $PWD.Path
+        // Paths given as objects: (Resolve-Path x).Path; the location's, (Get-Location).Path and $PWD.Path, as text
         if matches!(lower.as_str(), "path" | "providerpath") && returns_path(target) {
             return self.expr(target);
+        }
+        if matches!(lower.as_str(), "path" | "providerpath") && is_location(target) {
+            return Ex::atom("(pwd)");
         }
         // (A file's folder, and a folder's: .Directory and .Parent)
         if lower == "parent" || lower == "directory" {
@@ -3243,7 +3597,7 @@ impl Emitter {
         }
         let base = self.expr(target);
         // (A member whose name isn't a word, as 'test:min' is, read by its name as text)
-        if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        if !is_word(name) {
             return Ex::atom(format!("{}[{}]", accessible(base), quote(name)));
         }
         Ex::atom(format!("{}.{}", accessible(base), member_name(name)))
@@ -3273,6 +3627,10 @@ impl Emitter {
     fn static_method(&mut self, ty: &str, method: &str, args: &[Expr]) -> Ex {
         let ty_key = type_key(ty);
         let lower = method.to_lowercase();
+        // (A stopwatch: made started, or stopped)
+        if dotnet::is_stopwatch(ty) && args.is_empty() && matches!(lower.as_str(), "startnew" | "new") {
+            return Ex::atom(if lower == "startnew" { "(stopwatch new --start)" } else { "(stopwatch new)" });
+        }
         // (A file's permissions on Linux and macOS, as [System.IO.UnixFileMode]'UserRead, UserExecute' names them,
         // 2026-12-10: the scripts' tests make their stand-in programs runnable so)
         if ty_key == "io.file" && lower == "setunixfilemode" && args.len() == 2 {
@@ -3322,14 +3680,15 @@ impl Emitter {
             ("io.path", "getfilenamewithoutextension", 1) => call("basename --stem"),
             ("io.path", "getextension", 1) => call("basename --ext"),
             ("io.path", "getdirectoryname", 1) => call("dirname"),
-            ("io.file", "readalltext", 1 | 2) => Ex::atom(format!("(cat {})", words[0])),
-            ("io.file", "readalllines", 1 | 2) => Ex::atom(format!("(cat --lines {})", words[0])),
-            ("io.file", "writealltext", 2 | 3) => Ex::atom(format!("(save -n {} {})", words[0], words[1])),
-            ("io.file", "writealllines", 2 | 3) => Ex::atom(format!("(save {} {})", words[0], words[1])),
-            ("io.file", "appendalltext", 2 | 3) => Ex::atom(format!("(save -a -n {} {})", words[0], words[1])),
+            // (A file's methods are checked as .NET checks them, failing as it throws: `dotnet`)
+            ("io.file", "readalltext", n @ (1 | 2)) => Ex::atom(format!("(dotnet-call File.ReadAllText {n} cat {})", words[0])),
+            ("io.file", "readalllines", n @ (1 | 2)) => Ex::atom(format!("(dotnet-call File.ReadAllLines {n} cat --lines {})", words[0])),
+            ("io.file", "writealltext", n @ (2 | 3)) => Ex::atom(format!("(dotnet-call File.WriteAllText {n} save -n {} {})", words[0], words[1])),
+            ("io.file", "writealllines", n @ (2 | 3)) => Ex::atom(format!("(dotnet-call File.WriteAllLines {n} save {} {})", words[0], words[1])),
+            ("io.file", "appendalltext", n @ (2 | 3)) => Ex::atom(format!("(dotnet-call File.AppendAllText {n} save -a -n {} {})", words[0], words[1])),
             ("io.file", "exists", 1) => call("exists --file"),
             ("io.directory", "exists", 1) => call("exists --dir"),
-            ("io.directory", "createdirectory", 1) => call("mkdir -p"),
+            ("io.directory", "createdirectory", 1) => call("dotnet-call Directory.CreateDirectory 1 mkdir -p"),
             ("regex" | "text.regularexpressions.regex", "escape", 1) => call("regex-escape"),
             ("regex" | "text.regularexpressions.regex", "ismatch", 2) => {
                 let text = self.expr(&args[0]).wrapped();
@@ -3350,7 +3709,7 @@ impl Emitter {
                         }
                     };
                 }
-                Ex::atom(format!("({text} | replace -r {} {})", words[1], words[2]))
+                Ex::atom(format!("({text} | dotnet-call Regex.Replace 3 replace -r {} {})", words[1], words[2]))
             }
             ("net.webutility" | "web.httputility", "htmlencode", 1) => call("html-encode"),
             ("math", "round", 1) => call("round"),
@@ -3372,11 +3731,37 @@ impl Emitter {
     }
 
     fn method(&mut self, target: &Expr, method: &str, args: &[Expr]) -> Ex {
+        // ($Host.UI.RawUI.ReadKey(): a key typed)
+        if method.eq_ignore_ascii_case("ReadKey") && args.len() <= 1 && is_host_member(target, &["UI", "RawUI"]) {
+            return Ex::atom("(ps-host --read-key)");
+        }
         let lower = method.to_lowercase();
         if let Some(ex) = self.typed_method(target, &lower, args) {
             return ex;
         }
         let base = self.expr(target).wrapped();
+        // (A method called on $null fails, as PowerShell's does: checked where the target could be null, which a
+        // literal, a list or map made there and a method's result can't; ForEach and Where take $null)
+        let maybe_null = may_be_null(target);
+        // (dotnet-string's methods check it themselves, so a loop calling them pays for no check)
+        let checked = matches!(
+            (lower.as_str(), args.len()),
+            ("substring", 1 | 2) | ("replace", 2) | ("padleft" | "padright", 1 | 2) | ("indexof", 2 | 3) | ("lastindexof", 2) | ("remove", 1 | 2) | ("insert", 2) | ("foreach" | "where", _)
+        );
+        // (A method only text has, which a list's items take by member enumeration, fails on an empty list too: it
+        // has no item to take it, "Method invocation failed because [System.Object[]] does not contain a method named
+        // 'Trim'")
+        let text_only = matches!(
+            (lower.as_str(), args.len()),
+            ("trim" | "trimstart" | "trimend", _) | ("tolower" | "tolowerinvariant" | "toupper" | "toupperinvariant", 0) | ("startswith" | "endswith", 1 | 2) | ("split", _)
+        );
+        let base = match lower.as_str() {
+            // (ForEach and Where on $null go over nothing, as PowerShell's do)
+            "foreach" | "where" if maybe_null => format!("(list {})", as_arg(&base)),
+            _ if text_only && (maybe_null || matches!(target, Expr::Array(_) | Expr::SubArray(_))) => format!("(dotnet-target --method {method} {})", as_arg(&base)),
+            _ if maybe_null && !checked => format!("(dotnet-target {})", as_arg(&base)),
+            _ => base,
+        };
         let words: Vec<String> = args.iter().map(|a| self.word(a)).collect();
         let pipe = |command: &str| Ex::atom(format!("({base} | {command}{})", words.iter().map(|w| format!(" {w}")).collect::<String>()));
         match (lower.as_str(), args.len()) {
@@ -3395,7 +3780,7 @@ impl Emitter {
                 let command = if lower == "startswith" { "starts-with" } else { "ends-with" };
                 Ex::atom(format!("({base} | {command}{} {})", if ignore { " -i" } else { "" }, words[0]))
             }
-            ("replace", 2) => pipe("replace"),
+            ("replace", 2) => Ex::atom(format!("(dotnet-string Replace {} {})", as_arg(&base), words.join(" "))),
             // (A split is always a list, one part or many, as .Split() gives an array)
             ("split", 0 | 1) => Ex::atom(format!("({base} | split{} | list)", words.iter().map(|w| format!(" {w}")).collect::<String>())),
             ("split", 2) if matches!(&args[1], Expr::Static(_, n) if n.eq_ignore_ascii_case("RemoveEmptyEntries")) || literal_text(&args[1]).is_some_and(|t| t.eq_ignore_ascii_case("RemoveEmptyEntries")) => {
@@ -3424,18 +3809,15 @@ impl Emitter {
             }
             ("invoke" | "invokereturnasis", _) => Ex::atom(format!("(run {base}{})", args.iter().map(|a| format!(" {}", self.value_word(a))).collect::<String>())),
             ("gettype", 0) => Ex::atom(format!("(type-name --full {base})")),
-            ("substring", 1 | 2) => pipe("substr"),
+            ("substring", 1 | 2) => Ex::atom(format!("(dotnet-string Substring {} {})", as_arg(&base), words.join(" "))),
             ("indexof", 1) => pipe("index-of"),
             ("tostring", 0) => Ex::atom(format!("(str {base})")),
-            ("tostring", 1 | 2) if literal_text(&args[0]).is_some() => Ex::atom(format!("(format {} {base})", quote(&format!("{{0:{}}}", literal_text(&args[0]).unwrap_or_default())))),
+            // (A format .NET can't read fails as its ToString throws)
+            ("tostring", n @ (1 | 2)) if literal_text(&args[0]).is_some() => Ex::atom(format!("(dotnet-call Value.ToString {n} format {} {})", quote(&format!("{{0:{}}}", literal_text(&args[0]).unwrap_or_default())), as_arg(&base))),
             // (A culture given as the only argument changes nothing here: the invariant culture's text)
             ("tostring", 1) if matches!(&args[0], Expr::Static(..)) => Ex::atom(format!("(str {base})")),
-            ("tostring", 1 | 2) => Ex::atom(format!("(format (\"{{0:\" + {} + \"}}\") {base})", self.expr(&args[0]).wrapped())),
-            ("padleft" | "padright", 1) => {
-                let width = literal_text(&args[0]).unwrap_or_default();
-                let sign = if lower == "padright" { "-" } else { "" };
-                Ex::atom(format!("(format \"{{0,{sign}{width}}}\" {base})"))
-            }
+            ("tostring", n @ (1 | 2)) => Ex::atom(format!("(dotnet-call Value.ToString {n} format (\"{{0:\" + {} + \"}}\") {})", self.expr(&args[0]).wrapped(), as_arg(&base))),
+            ("padleft" | "padright", 1 | 2) => Ex::atom(format!("(dotnet-string {} {} {})", dotnet::method_name(&lower), as_arg(&base), words.join(" "))),
             ("equals", 1) => Ex::op(format!("{base} == {}", self.expr(&args[0]).wrapped())),
             // (A PowerShell map's keys ignore case)
             ("containskey", 1) => Ex::op(format!("{} ini {base}", self.expr(&args[0]).wrapped())),
@@ -3677,6 +4059,26 @@ fn accessible(ex: Ex) -> String {
 }
 
 /// A property's name in Proxy Terminal: a file's by its own names, others as written.
+/// Whether an expression is `$Host.UI.RawUI.<member>`.
+fn is_host_raw_ui(expr: &Expr, member: &str) -> bool {
+    is_host_member(expr, &["UI", "RawUI", member])
+}
+
+/// Whether an expression is `$Host` and these members of it in turn (`$Host.UI.RawUI`).
+fn is_host_member(expr: &Expr, path: &[&str]) -> bool {
+    match (expr, path.split_last()) {
+        (Expr::Var(v), None) => v.name.eq_ignore_ascii_case("Host") && v.scope.is_none(),
+        (Expr::Member(inner, name), Some((last, rest))) => name.eq_ignore_ascii_case(last) && is_host_member(inner, rest),
+        _ => false,
+    }
+}
+
+/// Whether a member's name can follow a `.` in Proxy Terminal: letters, digits and `_`, not starting with a digit
+/// (`.204` is read by its name as text: 2026-12-11, `$responses.204` was translated to text Proxy Terminal can't read).
+fn is_word(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn member_name(name: &str) -> String {
     match name.to_lowercase().as_str() {
         "fullname" => "path".into(),
@@ -3709,12 +4111,27 @@ fn type_key(ty: &str) -> String {
     ty.to_lowercase().trim_start_matches("system.").to_string()
 }
 
-/// Whether an expression gives a path as PowerShell's path objects (whose .Path is the path itself).
-fn returns_path(expr: &Expr) -> bool {
+/// Whether an expression is the location: `$PWD` or `(Get-Location)`.
+fn is_location(expr: &Expr) -> bool {
     match expr {
         Expr::Var(v) => v.name.eq_ignore_ascii_case("PWD"),
         Expr::Paren(value) => match value.as_ref() {
-            Value::Chain(chain) => matches!(chain.first.elements.last(), Some(Element::Command(Command { call: Call::Name(n), .. })) if matches!(n.to_lowercase().as_str(), "resolve-path" | "rvpa" | "get-location" | "gl" | "pwd")),
+            Value::Chain(chain) => {
+                chain.rest.is_empty()
+                    && matches!(chain.first.elements.as_slice(), [Element::Command(Command { call: Call::Name(n), args, .. })] if args.is_empty() && matches!(n.to_lowercase().as_str(), "get-location" | "gl" | "pwd"))
+            }
+            Value::Stmt(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether an expression gives a path as Resolve-Path's objects (whose .Path is the path itself: Get-Location's and
+/// $PWD's are PathInfo objects of their own).
+fn returns_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(value) => match value.as_ref() {
+            Value::Chain(chain) => matches!(chain.first.elements.last(), Some(Element::Command(Command { call: Call::Name(n), .. })) if matches!(n.to_lowercase().as_str(), "resolve-path" | "rvpa")),
             Value::Stmt(_) => false,
         },
         _ => false,

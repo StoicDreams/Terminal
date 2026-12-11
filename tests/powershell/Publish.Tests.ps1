@@ -8,7 +8,17 @@ BeforeAll {
 param([switch]$major, [switch]$minor)
 "{name} major=$major minor=$minor" | Add-Content -LiteralPath $env:PUBLISH_LOG
 if ($env:PUBLISH_FAIL -eq '{name}') { exit 3 }
+# (Waits for the Rust tests to start, so it passes only beside them)
+if ($env:PUBLISH_MEET -eq '{name}') {
+    $until = (Get-Date).AddSeconds(60)
+    while (-not ((Get-Content -LiteralPath $env:PUBLISH_LOG) -contains 'cargo test') -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 50 }
+    if (-not ((Get-Content -LiteralPath $env:PUBLISH_LOG) -contains 'cargo test')) { exit 4 }
+}
 '@.Replace('{name}', $Name)
+    }
+    # The log's lines with those from `$From` to `$To` (the tests, run at once) in name order
+    function Get-Order([string[]]$Lines, [int]$From, [int]$To) {
+        @($Lines | Select-Object -First $From) + @($Lines[$From..$To] | Sort-Object) + @($Lines | Select-Object -Skip ($To + 1))
     }
     <# Runs Publish.ps1 in a new project whose cargo writes its arguments to the log, and fails when told to. #>
     function Invoke-Publish([string[]]$Arguments = @(), [hashtable]$Environment = @{}, [switch]$ScriptTests) {
@@ -31,25 +41,27 @@ if ($env:PUBLISH_FAIL -eq '{name}') { exit 3 }
 AfterAll { Remove-TestTemps }
 
 Describe 'Publish.ps1' {
-    It 'updates the dependencies, runs the scripts'' tests, the Rust tests and the end-to-end tests, then increments the version' {
-        $result = Invoke-Publish -ScriptTests
+    It 'updates the dependencies, runs the scripts'' tests, the Rust tests and the end-to-end tests at once, then increments the version' {
+        $result = Invoke-Publish -ScriptTests -Environment @{ PUBLISH_MEET = 'TestScripts' }
         $result.Code | Should -Be 0 -Because $result.Output
-        $result.Lines | Should -Be @('cargo update', 'TestScripts major=False minor=False', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml', 'IncrementVersion major=False minor=False', 'cargo update --workspace --offline')
+        Get-Order $result.Lines 1 3 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml', 'TestScripts major=False minor=False', 'IncrementVersion major=False minor=False', 'cargo update --workspace --offline')
         $result.Output | Should -MatchExactly (Text 'Ready to commit.')
         @(Get-ChildItem -LiteralPath (Join-Path $result.Dir '.logs')).Count | Should -Be 0
     }
 
     It '-Version minor and major reach IncrementVersion, and the skips leave their steps out' {
         (Invoke-Publish '-Version', 'minor', '-SkipCargoUpdate', '-SkipTests').Lines | Should -Be @('IncrementVersion major=False minor=True', 'cargo update --workspace --offline')
-        (Invoke-Publish '-Version', 'major', '-SkipIncrementVersion').Lines | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml')
+        Get-Order (Invoke-Publish '-Version', 'major', '-SkipIncrementVersion').Lines 1 2 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml')
     }
 
-    It 'failing tests stop it before the version, leaving what it printed in .logs' {
+    It 'failing tests stop it before the version, each named, leaving what it printed in .logs' {
         $result = Invoke-Publish -Environment @{ PUBLISH_FAIL = 'cargo test' }
         $result.Code | Should -Not -Be 0
-        $result.Lines | Should -Be @('cargo update', 'cargo test')
+        Get-Order $result.Lines 1 2 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml')
         $logs = @(Get-ChildItem -LiteralPath (Join-Path $result.Dir '.logs'))
         $logs.Count | Should -Be 1
-        [System.IO.File]::ReadAllText($logs[0].FullName) | Should -MatchExactly (Text 'Run the Rust tests failed with exit code 4.')
+        $log = [System.IO.File]::ReadAllText($logs[0].FullName)
+        $log | Should -MatchExactly (Text 'Run the Rust tests failed with exit code 4.')
+        $log | Should -MatchExactly (Text 'Run the end-to-end tests failed with exit code 4.')
     }
 }

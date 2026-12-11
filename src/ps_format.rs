@@ -19,6 +19,8 @@ pub struct Formatting {
     /// The screen's width in characters (the shell sets it before each value: its terminal's, else 80, as
     /// PowerShell's when its output isn't a terminal); 0 is 80
     pub width: usize,
+    /// A list's values kept whole, not wrapped at the width, as Out-String keeps them
+    pub unwrapped: bool,
 }
 
 enum View {
@@ -236,6 +238,55 @@ pub fn long_date(date: &crate::clock::Date, windows: bool) -> String {
 }
 
 impl Formatting {
+    /// Format-Table's lines: the items' fields (or those named) as columns as wide as their widest cell, numbers to the
+    /// right, between blank lines, as PowerShell lays out a table it was given all of.
+    fn formatted_table(&self, items: &[Value], property: Option<Vec<String>>, hide_headers: bool) -> Vec<String> {
+        let Some(first) = items.first() else { return Vec::new() };
+        let columns: Vec<String> = property.unwrap_or_else(|| fields_of(first).into_iter().map(|(n, _)| n).collect());
+        if columns.is_empty() {
+            return items.iter().map(Value::to_text).collect();
+        }
+        let rows: Vec<Vec<Value>> = items.iter().map(|item| columns.iter().map(|c| field_named(item, c)).collect()).collect();
+        let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(cell).collect()).collect();
+        let right: Vec<bool> = rows[0].iter().map(right_aligned).collect();
+        let widths: Vec<usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| cells.iter().map(|r| r[i].chars().count()).chain([if hide_headers { 0 } else { c.chars().count() }]).max().unwrap_or(0))
+            .collect();
+        let screen = self.screen();
+        let mut lines = vec![String::new()];
+        if !hide_headers {
+            lines.push(header_row(&columns, &widths, &right, self.plain));
+            lines.push(dash_row(&columns, &widths, &right, self.plain));
+        }
+        lines.extend(cells.iter().map(|r| cut(row(r, &widths, &right), screen)));
+        lines.push(String::new());
+        lines
+    }
+
+    /// Format-List's lines: each item's fields (or those named) as `Name : value`, each item after a blank line.
+    fn formatted_list(&self, items: &[Value], property: Option<Vec<String>>) -> Vec<String> {
+        let mut lines = Vec::new();
+        let screen = self.screen();
+        for item in items {
+            let fields: Vec<(String, String)> = match &property {
+                Some(names) => names.iter().map(|n| (n.clone(), cell(&field_named(item, n)))).collect(),
+                None => fields_of(item).iter().map(|(n, v)| (n.clone(), cell(v))).collect(),
+            };
+            lines.push(String::new());
+            if fields.is_empty() {
+                lines.push(item.to_text());
+            } else {
+                lines.extend(list(&fields, self.plain, if self.unwrapped { usize::MAX } else { screen }));
+            }
+        }
+        if !items.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
     /// The screen's width.
     fn screen(&self) -> usize {
         if self.width == 0 { 80 } else { self.width }
@@ -263,6 +314,16 @@ impl Formatting {
                 .collect(),
             // (An object shown as its text, as a SecureString is)
             Value::Map(map) if matches!(map.borrow().get("PSView"), Some(Value::Str(v)) if v == "text") => vec![value.to_text()],
+            // (Format-Table's and Format-List's output: the items it was given, laid out as asked)
+            Value::Map(map) if matches!(map.borrow().get("PSView"), Some(Value::Str(v)) if v == "format-table" || v == "format-list") => {
+                let map = map.borrow();
+                let items = map.get("Items").map(|i| i.clone().into_items()).unwrap_or_default();
+                let property: Option<Vec<String>> = map.get("Property").filter(|p| !matches!(p, Value::Null)).map(|p| p.clone().into_items().iter().map(Value::to_text).collect());
+                let table = matches!(map.get("PSView"), Some(Value::Str(v)) if v == "format-table");
+                self.view = None;
+                self.pending_blank = false;
+                if table { self.formatted_table(&items, property, matches!(map.get("HideTableHeaders"), Some(Value::Bool(true)))) } else { self.formatted_list(&items, property) }
+            }
             Value::Map(map) if matches!(map.borrow().get("PSView"), Some(Value::Str(v)) if v == "hex") => {
                 self.pending_blank = true;
                 let label = map.borrow().get("Label").map(Value::to_text).unwrap_or_default();
@@ -360,13 +421,28 @@ impl Formatting {
                 lines.push(String::new());
                 self.view = Some(View::List);
             } else {
-                let columns: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
+                let mut columns: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
                 let cells: Vec<String> = fields.iter().map(|(_, v)| cell(v)).collect();
-                let right: Vec<bool> = if matches!(value, Value::Version(_)) { vec![false; 4] } else { fields.iter().map(|(_, v)| right_aligned(v)).collect() };
+                let mut right: Vec<bool> = if matches!(value, Value::Version(_)) { vec![false; 4] } else { fields.iter().map(|(_, v)| right_aligned(v)).collect() };
                 let mut widths: Vec<usize> = columns.iter().zip(&cells).map(|(c, v)| c.chars().count().max(v.chars().count())).collect();
                 if matches!(value, Value::Version(_)) {
                     // (A version's view has its own wider columns)
                     widths = vec![6, 6, 6, 8];
+                }
+                // (A column starting past the screen's edge is left out, and a column alone is as wide as the screen,
+                // as PowerShell lays out a table too wide for it: one starting on the screen is kept, its rows cut)
+                let room = self.screen().saturating_sub(1);
+                let mut start = 0;
+                let shown = widths.iter().take_while(|w| {
+                    let fits = start < room;
+                    start += **w + 1;
+                    fits
+                }).count().max(1);
+                columns.truncate(shown);
+                widths.truncate(shown);
+                right.truncate(shown);
+                if let [only] = widths.as_mut_slice() {
+                    *only = (*only).min(room);
                 }
                 lines.push(String::new());
                 lines.push(header_row(&columns, &widths, &right, self.plain));
@@ -382,7 +458,7 @@ impl Formatting {
             }
             View::List => {
                 let fields: Vec<(String, String)> = fields_of(value).iter().map(|(n, v)| (n.clone(), cell(v))).collect();
-                lines.extend(list(&fields, self.plain, screen));
+                lines.extend(list(&fields, self.plain, if self.unwrapped { usize::MAX } else { screen }));
                 lines.push(String::new());
                 self.pending_blank = false;
             }

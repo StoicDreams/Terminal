@@ -47,8 +47,38 @@ pub enum K {
     Trap(Block),
     /// A comment, carried to the translation: its text without `#` (each line of a `<# #>` block)
     Comment(String),
+    /// `class Name { ... }`: its properties and methods, and whether any is an instance's (not static)
+    Class(Class),
     /// Something read but never translated, named
     Unsupported(String),
+}
+
+/// A class: its static properties and methods (a constructor is an instance's).
+#[derive(Debug, Clone)]
+pub struct Class {
+    pub name: String,
+    pub props: Vec<ClassProp>,
+    pub methods: Vec<ClassMethod>,
+    /// Whether it has a property or method that isn't static (or a constructor, or a base class)
+    pub instance: bool,
+}
+
+/// `static [type] $name = default`
+#[derive(Debug, Clone)]
+pub struct ClassProp {
+    pub name: String,
+    pub ty: Option<String>,
+    pub default: Option<Expr>,
+}
+
+/// `static [type] Name(params) { body }`
+#[derive(Debug, Clone)]
+pub struct ClassMethod {
+    pub name: String,
+    /// The type it returns as written (`void`, `string`), none when not written
+    pub ty: Option<String>,
+    pub params: Vec<Param>,
+    pub body: Block,
 }
 
 /// What an assignment, a map's entry or `(...)` holds: a pipeline, or a statement used as a value.
@@ -81,6 +111,9 @@ pub struct Command {
     pub call: Call,
     pub args: Vec<Arg>,
     pub redirects: Vec<Redirect>,
+    /// The text of each argument that's values joined by commas (`a,b`), as written, by its place in `args`: what
+    /// PowerShell gives a program for it, as it is (`--reporter=list,json` one argument, `$a,$b` not read).
+    pub verbatim: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -545,6 +578,8 @@ impl<'a> P<'a> {
                 K::Function { name, params, body }
             }
             "param" => {
+                // (`param` can stand on a line of its own, its `(` on the next)
+                self.lines(E)?;
                 self.expect(Tok::LParen, "(")?;
                 K::Params(self.params()?)
             }
@@ -552,6 +587,7 @@ impl<'a> P<'a> {
                 let body = self.braced()?;
                 let mut catch = None;
                 let mut finally = None;
+                let mut catches = 0;
                 loop {
                     let save = self.pos;
                     self.lines(E)?;
@@ -567,10 +603,9 @@ impl<'a> P<'a> {
                                 self.eat(E, &Tok::Comma)?;
                             }
                             let block = self.braced()?;
-                            if catch.is_some() {
-                                return Ok(K::Unsupported("more than one catch block".into()));
-                            }
-                            catch = Some(block);
+                            // (Each is read, so what follows is too)
+                            catches += 1;
+                            catch.get_or_insert(block);
                         }
                         Some("finally") => {
                             self.take(E)?;
@@ -582,6 +617,9 @@ impl<'a> P<'a> {
                             break;
                         }
                     }
+                }
+                if catches > 1 {
+                    return Ok(K::Unsupported("more than one catch block".into()));
                 }
                 K::Try { body, catch, finally }
             }
@@ -606,6 +644,7 @@ impl<'a> P<'a> {
                 }
                 K::Trap(self.braced()?)
             }
+            "class" => K::Class(self.class()?),
             other => {
                 // (The rest of a class or the like is skipped as a block when it has one)
                 loop {
@@ -615,12 +654,110 @@ impl<'a> P<'a> {
                     }
                     self.pos = t.end;
                 }
+                // (Its body is skipped by its braces, not read as statements: a class's methods aren't)
                 if self.is(C, &Tok::LBrace)? {
-                    self.braced()?;
+                    let mut depth = 0usize;
+                    loop {
+                        let t = self.take(C)?;
+                        match t.kind {
+                            Tok::LBrace | Tok::AtBrace => depth += 1,
+                            Tok::RBrace => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Tok::End => return self.fail("needs '}' to close what it opened"),
+                            _ => {}
+                        }
+                    }
                 }
                 K::Unsupported(format!("'{other}'"))
             }
         })
+    }
+
+    /// A class after `class`: its name, then its properties and methods in braces.
+    fn class(&mut self) -> R<Class> {
+        let t = self.take(C)?;
+        let Some(name) = plain(&t.kind).map(str::to_string) else { return self.fail("needs the class's name") };
+        // (A base class, `: Base`, makes its objects another's)
+        let mut instance = false;
+        loop {
+            let t = self.peek(C)?;
+            match t.kind {
+                Tok::LBrace => break,
+                Tok::End => return self.fail("needs '{'"),
+                Tok::NewLine => {}
+                _ => instance = true,
+            }
+            self.pos = t.end;
+        }
+        self.take(C)?;
+        let (mut props, mut methods) = (Vec::new(), Vec::new());
+        loop {
+            loop {
+                self.lines(E)?;
+                if !self.eat(E, &Tok::Semi)? {
+                    break;
+                }
+            }
+            let t = self.peek(E)?;
+            // (A comment in a class's body isn't kept)
+            let _ = self.comments_before(t.start);
+            match t.kind {
+                Tok::RBrace => {
+                    self.pos = t.end;
+                    break;
+                }
+                Tok::End => return self.fail("needs '}' to close the class"),
+                _ => {}
+            }
+            let (mut is_static, mut ty) = (false, None);
+            loop {
+                let t = self.peek(E)?;
+                if t.kind == Tok::LBracket {
+                    if let Some((_, end)) = self.lx.attribute(t.start) {
+                        self.pos = end;
+                    } else {
+                        let (text, end) = self.lx.type_literal(t.start)?;
+                        ty = Some(text);
+                        self.pos = end;
+                    }
+                    self.lines(E)?;
+                } else if self.word_is("static")? {
+                    is_static = true;
+                    self.take(E)?;
+                } else if self.word_is("hidden")? {
+                    self.take(E)?;
+                } else {
+                    break;
+                }
+            }
+            instance |= !is_static;
+            let t = self.peek(E)?;
+            match &t.kind {
+                Tok::Variable(v) => {
+                    self.pos = t.end;
+                    let default = if self.eat(E, &Tok::Sym("="))? {
+                        self.lines(E)?;
+                        Some(self.expr()?)
+                    } else {
+                        None
+                    };
+                    props.push(ClassProp { name: v.name.clone(), ty, default });
+                }
+                kind => {
+                    let Some(method) = plain(kind).map(str::to_string) else { return self.fail("needs a property or method in the class") };
+                    self.pos = t.end;
+                    self.expect(Tok::LParen, "(")?;
+                    let params = self.params()?;
+                    let body = self.braced()?;
+                    methods.push(ClassMethod { name: method, ty, params, body });
+                }
+            }
+        }
+        Ok(Class { name, props, methods, instance })
     }
 
     /// A part of a `for (init; cond; step)`, up to `end`.
@@ -840,6 +977,7 @@ impl<'a> P<'a> {
         };
         let mut args = Vec::new();
         let mut redirects = Vec::new();
+        let mut verbatim = Vec::new();
         loop {
             let t = self.peek(C)?;
             match t.kind {
@@ -859,10 +997,16 @@ impl<'a> P<'a> {
                     self.pos = t.end;
                     args.push(Arg::Value(Expr::Bare(self.parts(parts)?)));
                 }
-                _ => args.push(Arg::Value(self.argument()?)),
+                _ => {
+                    let value = self.argument()?;
+                    if matches!(value, Expr::Array(_)) {
+                        verbatim.push((args.len(), self.lx.text(t.start, self.pos)));
+                    }
+                    args.push(Arg::Value(value));
+                }
             }
         }
-        Ok(Command { call, args, redirects })
+        Ok(Command { call, args, redirects, verbatim })
     }
 
     /// A comma right after what came before, joining a command's argument into a list.
@@ -1092,7 +1236,8 @@ impl<'a> P<'a> {
                     return self.hash(true);
                 }
                 let n = self.peek(E)?;
-                if n.kind == Tok::ColonColon && !n.space_before {
+                // (A type's static member, or its own: `[int]::MaxValue`, `[string].Name`)
+                if matches!(n.kind, Tok::ColonColon | Tok::Dot) && !n.space_before {
                     self.pos = save;
                     return self.postfix();
                 }
@@ -1112,6 +1257,10 @@ impl<'a> P<'a> {
             // (Only a unary operator starts a value: `[int] -and $x` is a type and an operator, 2026-12-10: `-is [int]
             // -and ...` couldn't be read)
             Tok::Op(op) => matches!(op.as_str(), "not" | "bnot" | "split" | "join"),
+            // (`[int]!$x`: a cast of a negation)
+            Tok::Sym("!") => !t.space_before,
+            // (`[Predicate[string]] { ... }`: a block cast to a delegate)
+            Tok::LBrace => true,
             kind => matches!(
                 kind,
                 Tok::Variable(_)
@@ -1134,9 +1283,23 @@ impl<'a> P<'a> {
         loop {
             let t = self.peek(E)?;
             if t.space_before {
+                // (`$x ++` ending its statement steps the variable, as `$x++` does)
+                if matches!(t.kind, Tok::Sym("++" | "--"))
+                    && matches!(expr, Expr::Var(_) | Expr::Member(..) | Expr::Index(..) | Expr::Static(..))
+                    && ends_statement(&self.lx.next(t.end, E)?.kind)
+                {
+                    self.pos = t.end;
+                    let Tok::Sym(op) = t.kind else { unreachable!("matched above") };
+                    return Ok(Expr::Postfix(Box::new(expr), op.into()));
+                }
                 return Ok(expr);
             }
             match t.kind {
+                // (`$r.204`: a member named by digits, which the lexer read as a number)
+                Tok::Number(ref text) if text.len() > 1 && text.starts_with('.') && text[1..].chars().all(|c| c.is_ascii_digit()) => {
+                    self.pos = t.end;
+                    expr = Expr::Member(Box::new(expr), text[1..].to_string());
+                }
                 Tok::Dot | Tok::QDot => {
                     let Some(member) = self.lx.member(t.end)? else { return Ok(expr) };
                     let name = match member.kind {
@@ -1173,6 +1336,10 @@ impl<'a> P<'a> {
                         self.pos = n.end;
                         let args = self.call_args()?;
                         expr = Expr::Invoke(Box::new(expr), name, args);
+                    } else if n.kind == Tok::LBrace && !n.space_before {
+                        // (A method given a block with no parentheses: `.Where{ ... }`, `.ForEach{ ... }`)
+                        let block = self.braced()?;
+                        expr = Expr::Invoke(Box::new(expr), name, vec![Expr::ScriptBlock(block)]);
                     } else {
                         expr = Expr::Member(Box::new(expr), name);
                     }
@@ -1202,7 +1369,7 @@ impl<'a> P<'a> {
                     self.expect(Tok::RBracket, "]")?;
                     expr = Expr::Index(Box::new(expr), Box::new(index));
                 }
-                Tok::Sym(op @ ("++" | "--")) if matches!(expr, Expr::Var(_) | Expr::Member(..) | Expr::Index(..)) => {
+                Tok::Sym(op @ ("++" | "--")) if matches!(expr, Expr::Var(_) | Expr::Member(..) | Expr::Index(..) | Expr::Static(..)) => {
                     self.pos = t.end;
                     expr = Expr::Postfix(Box::new(expr), op.into());
                 }
@@ -1690,12 +1857,17 @@ mod tests {
             ("continue outer", "continue to a label"),
             (":outer foreach ($i in 1) { }", "loop labels (:name)"),
             ("try { 1 } catch { 2 } catch { 3 }", "more than one catch block"),
-            ("class Foo { [int]$x }", "'class'"),
             ("enum Color { Red }", "'enum'"),
             ("using namespace System.IO", "'using'"),
         ] {
             assert!(matches!(one(source), K::Unsupported(w) if w == what), "{source}");
         }
+        // (A class is read whole: its properties, methods and whether any is an instance's)
+        let K::Class(class) = one("class Foo : Base {\n  # a note\n  static [int] $N = 1\n  hidden [string]$Name\n  [ValidateNotNull()] static [void] Go([int]$a) { $a }\n  Foo() { }\n}") else { panic!("a class") };
+        assert_eq!((class.name.as_str(), class.props.len(), class.methods.len(), class.instance), ("Foo", 2, 2, true));
+        assert_eq!((class.props[0].name.as_str(), class.props[0].ty.as_deref(), class.methods[0].name.as_str(), class.methods[0].ty.as_deref()), ("N", Some("int"), "Go", Some("void")));
+        let K::Class(class) = one("class S { static [string] $P; static [void] M() { } }") else { panic!("a class") };
+        assert!(!class.instance);
     }
 
     #[test]
