@@ -1,0 +1,2616 @@
+//! Runs Proxy Terminal's language: statements, pipelines of built-in commands, functions, scripts and programs,
+//! variables, and the environment programs get.
+
+use crate::ast::*;
+use crate::builtins;
+use crate::system::{Input, Output, SharedWriter, Spawn, System};
+use crate::value::{Map, Value, compare, equals};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How running a statement ended, when it didn't simply finish.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Flow {
+    /// A built-in command failed: said, and the script carries on unless it was told to stop at failures
+    Fail(String),
+    /// The script stops (a `throw`, or a failure it was told to stop at), unless a `try` catches it
+    Error(String),
+    /// Ctrl+C, or the job running it stopped: the script stops, and no `catch` takes it (a `finally` still runs), so a
+    /// `try` in a loop can't keep it going
+    Interrupted,
+    Break,
+    Continue,
+    Return(Value),
+    Exit(i32),
+}
+
+pub type Res<T> = Result<T, Flow>;
+
+/// What an interrupted script says it stopped with.
+pub const INTERRUPTED: &str = "Interrupted";
+
+/// A built-in command's failure.
+pub fn fail<T>(message: impl Into<String>) -> Res<T> {
+    Err(Flow::Fail(message.into()))
+}
+
+/// Where a statement's output goes.
+pub enum Out {
+    /// Shown on the shell's output
+    Print,
+    /// Kept as values, for a variable, a condition or the next command
+    Capture(Vec<Value>),
+    Discard,
+    /// Written to a file as text
+    File(std::fs::File),
+    /// Each value sent down the rest of its pipeline as it comes, so a long command's output shows as it's written
+    Stream(Box<Stream>),
+}
+
+/// The rest of a pipeline that a command's values go down one at a time, and where its output goes.
+pub struct Stream {
+    rest: Pipeline,
+    inner: Out,
+    /// The first error the rest of the pipeline stopped with, after which nothing more is sent down it
+    error: Option<Flow>,
+}
+
+/// The shell's own output or errors.
+#[derive(Clone)]
+pub enum Term {
+    /// The process's own, which programs started share
+    Process,
+    Writer(SharedWriter),
+}
+
+impl Term {
+    fn write(&self, bytes: &[u8]) {
+        match self {
+            Term::Process => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            Term::Writer(writer) => {
+                let mut writer = writer.clone();
+                let _ = writer.write_all(bytes);
+                let _ = writer.flush();
+            }
+        }
+    }
+
+    fn write_err(&self, bytes: &[u8]) {
+        match self {
+            Term::Process => {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            }
+            other => other.write(bytes),
+        }
+    }
+
+    fn output(&self) -> Output {
+        match self {
+            Term::Process => Output::Inherit,
+            Term::Writer(writer) => Output::Shared(writer.clone()),
+        }
+    }
+}
+
+/// What a shell starts with.
+pub struct Config {
+    pub system: Arc<dyn System>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub stdout: Term,
+    pub stderr: Term,
+    /// Whether programs read the process's own input (a terminal), or none
+    pub stdin: bool,
+    /// Errors are shown in red
+    pub color: bool,
+}
+
+impl Config {
+    /// The process's own environment, folder, output and programs.
+    pub fn this_process() -> Self {
+        Self {
+            system: Arc::new(crate::system::RealSystem),
+            env: std::env::vars().collect(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            stdout: Term::Process,
+            stderr: Term::Process,
+            stdin: true,
+            color: std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Options {
+    /// `set -e`: stop at any failing command
+    pub errexit: bool,
+    /// `set stop-on-error`: stop at a failing built-in command
+    pub stop_on_error: bool,
+}
+
+/// A script being run: its file and arguments.
+struct Frame {
+    path: Option<PathBuf>,
+    /// For a translated script, the PowerShell line each of its lines came from
+    lines: Option<LineMap>,
+    args: Vec<Value>,
+    /// The script's own scope, which `script name = …` sets (PowerShell's `$script:`)
+    scope: usize,
+}
+
+/// Where a command's errors go.
+#[derive(Clone, Copy, PartialEq)]
+enum ErrTo {
+    Term,
+    Null,
+    Out,
+}
+
+/// How deep functions and scripts may call each other.
+const MOST_CALLS: usize = 200;
+/// The most items a range makes.
+const MOST_RANGE: i64 = 10_000_000;
+/// The longest text `*` repeats one to (a gigabyte), past which it's an error rather than all the memory there is.
+const MOST_TEXT: usize = 1 << 30;
+
+pub struct Shell {
+    scopes: Vec<HashMap<String, Value>>,
+    functions: HashMap<String, Rc<FnDef>>,
+    env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub dirs: Vec<PathBuf>,
+    pub status: i32,
+    pub options: Options,
+    pub system: Arc<dyn System>,
+    pub stdout: Term,
+    pub stderr: Term,
+    pub stdin: bool,
+    color: bool,
+    frames: Vec<Frame>,
+    calls: usize,
+    /// Where errors go that aren't redirected: a block, function or script run with `2>&1` or `2> /dev/null` sends
+    /// every program's and command's errors in it there, as PowerShell's redirect of a script block does
+    errs: ErrTo,
+    /// Whether the last command run was a program's, which `set -e` stops a PowerShell script on (as
+    /// $PSNativeCommandUseErrorActionPreference does), where a command's own failure stops it only with stop-on-error
+    last_program: bool,
+    /// The error a catch last caught, and the line it was raised on: thrown again, it names that line, as a
+    /// PowerShell trap's `break` does (2026-12-10: a Publish's failure named its trap's line)
+    caught: Option<(String, usize)>,
+    /// The status a web server answered a failed `fetch` with, which a catch gives as `$errorstatus`
+    pub(crate) error_status: Option<i64>,
+    /// The line of the statement running, for errors
+    line: usize,
+    /// How many `try` blocks (or Pester tests) are running, which a translated script's missing command stops, as
+    /// PowerShell's statement-stopping errors stop a try
+    trying: usize,
+    /// Set when the user presses Ctrl+C: loops and the next statement stop
+    pub interrupted: Arc<AtomicBool>,
+    /// What ends the programs this shell waits for, when it's a job's: set when the job is stopped or let go. (A
+    /// foreground program has none: Ctrl+C reaches it from the terminal, and one that takes Ctrl+C itself runs on)
+    pub cancel: Option<crate::system::Cancel>,
+    /// Lines typed at the prompt, for `history`
+    pub history: Vec<String>,
+    /// The file `transcript start` keeps what the shell writes in, until `transcript stop`
+    pub transcript: Option<std::fs::File>,
+    /// The PowerShell modules loaded for their commands
+    loaded_modules: Vec<PathBuf>,
+    /// Programs `start` started, by id, for their exit codes and kept output
+    pub running: HashMap<u32, Box<dyn crate::system::Running>>,
+    /// How a translated PowerShell script's output is shown: its open table
+    pub ps_format: crate::ps_format::Formatting,
+    /// The aliases a translated PowerShell script made (Set-Alias), by name, with the command each names and its
+    /// options (None, ReadOnly, AllScope)
+    pub ps_aliases: Vec<(String, String, String)>,
+    /// The jobs started (Start-Job, Start-ThreadJob), and the id the next one is given
+    pub jobs: Vec<crate::builtins::Job>,
+    pub next_job_id: u32,
+    /// The Pester run going on (Invoke-Pester): the tests found, the one running, and its mocks
+    #[cfg(feature = "pester")]
+    pub(crate) pester: Option<Box<crate::pester::Runner>>,
+}
+
+impl Shell {
+    pub fn new(config: Config) -> Self {
+        let mut global = HashMap::new();
+        global.insert("exitcode".to_string(), Value::Int(0));
+        Self {
+            scopes: vec![global],
+            functions: HashMap::new(),
+            env: config.env,
+            cwd: config.cwd,
+            dirs: Vec::new(),
+            status: 0,
+            options: Options::default(),
+            system: config.system,
+            stdout: config.stdout,
+            stderr: config.stderr,
+            stdin: config.stdin,
+            color: config.color,
+            frames: vec![Frame { path: None, lines: None, args: Vec::new(), scope: 0 }],
+            calls: 0,
+            errs: ErrTo::Term,
+            last_program: false,
+            caught: None,
+            error_status: None,
+            line: 0,
+            trying: 0,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            cancel: None,
+            history: Vec::new(),
+            transcript: None,
+            loaded_modules: Vec::new(),
+            running: HashMap::new(),
+            // (Tables' headers in color only where the shell shows colors, as PowerShell's are only on its screen)
+            ps_format: {
+                let mut formatting = crate::ps_format::Formatting::default();
+                formatting.plain = !config.color;
+                formatting
+            },
+            ps_aliases: Vec::new(),
+            jobs: Vec::new(),
+            next_job_id: 1,
+            #[cfg(feature = "pester")]
+            pester: None,
+        }
+    }
+
+    /// A program to run here: in this folder, with this environment, ended when this shell's programs are cancelled.
+    pub fn spawn(&self, program: String, args: Vec<String>) -> Spawn {
+        Spawn { program, args, cwd: self.cwd.clone(), env: self.env.clone(), cancel: self.cancel.clone() }
+    }
+
+    // The environment
+
+    pub fn env_var(&self, name: &str) -> Option<&str> {
+        let any_case = self.env_names_any_case();
+        self.env.iter().find(|(k, _)| same_env_name(any_case, k, name)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_env(&mut self, name: &str, value: String) {
+        let any_case = self.env_names_any_case();
+        match self.env.iter_mut().find(|(k, _)| same_env_name(any_case, k, name)) {
+            Some(entry) => entry.1 = value,
+            None => self.env.push((name.to_string(), value)),
+        }
+    }
+
+    pub fn remove_env(&mut self, name: &str) {
+        let any_case = self.env_names_any_case();
+        self.env.retain(|(k, _)| !same_env_name(any_case, k, name));
+    }
+
+    /// Whether environment variable names match in any case: on Windows, as its environment reads them; by the
+    /// computer the shell runs on, not the one proxsh was built for.
+    fn env_names_any_case(&self) -> bool {
+        self.system.os() == "windows"
+    }
+
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
+    }
+
+    /// The home folder: `HOME`, or `USERPROFILE` on Windows.
+    pub fn home(&self) -> Option<PathBuf> {
+        self.env_var("HOME").or_else(|| self.env_var("USERPROFILE")).filter(|h| !h.is_empty()).map(PathBuf::from)
+    }
+
+    /// A path as written, from the shell's folder, with `~` as home.
+    pub fn path(&self, text: &str) -> PathBuf {
+        // (A PowerShell script's `\` divides folders on every system, as PowerShell reads `.\` and `dir\file` on Linux
+        // and macOS too: 2026-12-10, `Get-ChildItem -Path .\` looked for a file named `.\`)
+        let unix_ps;
+        let text = if !cfg!(windows) && crate::value::powershell_text() && text.contains('\\') {
+            unix_ps = text.replace('\\', "/");
+            unix_ps.as_str()
+        } else {
+            text
+        };
+        let expanded = match text.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => match self.home() {
+                Some(home) => home.join(rest.trim_start_matches(['/', '\\'])),
+                None => PathBuf::from(text),
+            },
+            _ => PathBuf::from(text),
+        };
+        if text == "/dev/null" {
+            return expanded;
+        }
+        let joined = self.cwd.join(expanded);
+        normalize(&joined)
+    }
+
+    // Variables
+
+    pub fn get_var(&self, name: &str) -> Value {
+        match name {
+            "?" => return Value::Int(self.status as i64),
+            "env" => {
+                let mut map = Map::new();
+                for (k, v) in &self.env {
+                    map.insert(k.clone(), Value::Str(v.clone()));
+                }
+                return Value::Map(map);
+            }
+            "os" => return Value::Str(self.system.os().into()),
+            "pid" => return Value::Int(i64::from(self.system.pid())),
+            "arch" => return Value::Str(arch_name().into()),
+            "scriptpath" | "0" => {
+                return self.script_path().map(|p| Value::Str(crate::value::path_text(&p))).unwrap_or(Value::Null);
+            }
+            "scriptdir" => {
+                return match self.script_path() {
+                    Some(p) => Value::Str(p.parent().map(crate::value::path_text).unwrap_or_default()),
+                    None => Value::Str(crate::value::path_text(&self.cwd)),
+                };
+            }
+            "HOME" if self.env_var("HOME").is_none() => {
+                return self.home().map(|h| Value::Str(crate::value::path_text(&h))).unwrap_or(Value::Null);
+            }
+            _ => {}
+        }
+        if let Some(n) = name.parse::<usize>().ok().filter(|n| *n > 0) {
+            return self.frames.last().and_then(|f| f.args.get(n - 1).cloned()).unwrap_or(Value::Null);
+        }
+        for scope in self.scopes.iter().rev() {
+            if let Some(value) = scope.get(name) {
+                return value.clone();
+            }
+        }
+        if name == "args" {
+            return Value::List(self.frames.last().map(|f| f.args.clone()).unwrap_or_default());
+        }
+        self.env_var(name).map(|v| Value::Str(v.to_string())).unwrap_or(Value::Null)
+    }
+
+    /// Sets a variable in the innermost scope (a function's, or the script's).
+    pub fn set_var(&mut self, name: &str, value: Value) {
+        let scope = if name == "exitcode" { 0 } else { self.scopes.len() - 1 };
+        put(&mut self.scopes[scope], name, value);
+    }
+
+    /// The scope a variable is in (the innermost that has it), or the innermost when none has it, for a reference.
+    pub fn scope_of(&self, name: &str) -> usize {
+        (0..self.scopes.len()).rev().find(|&i| self.scopes[i].contains_key(name)).unwrap_or(self.scopes.len() - 1)
+    }
+
+    /// A variable in a given scope (from a reference), else as `$name` reads it.
+    pub fn get_in(&self, scope: usize, name: &str) -> Value {
+        match self.scopes.get(scope).and_then(|s| s.get(name)) {
+            Some(value) => value.clone(),
+            None => self.get_var(name),
+        }
+    }
+
+    /// Sets a variable in a given scope (from a reference), when that scope is still there.
+    pub fn set_in(&mut self, scope: usize, name: &str, value: Value) {
+        match self.scopes.get_mut(scope) {
+            Some(held) => put(held, name, value),
+            None => self.set_var_anywhere(name, value),
+        }
+    }
+
+    /// Sets a variable where it is (the innermost scope that has it), else in the innermost scope, as `let` does.
+    pub fn set_var_anywhere(&mut self, name: &str, value: Value) {
+        let scope = (0..self.scopes.len()).rev().find(|&i| self.scopes[i].contains_key(name)).unwrap_or(self.scopes.len() - 1);
+        self.scopes[scope].insert(name.to_string(), value);
+    }
+
+    /// Sets a variable (`=`) or adds to it (`+=`) where it is (the innermost scope that has it), else in the innermost
+    /// scope, changing a list in place, as a .NET collection's Add changes it for every scope holding it.
+    pub fn change_var(&mut self, name: &str, op: AssignOp, value: Value) -> Res<()> {
+        let scope = (0..self.scopes.len()).rev().find(|&i| self.scopes[i].contains_key(name)).unwrap_or(self.scopes.len() - 1);
+        let mut current = self.scopes[scope].get_mut(name).map(std::mem::take).unwrap_or(Value::Null);
+        let result = set_path(&mut current, &[], op, value);
+        put(&mut self.scopes[scope], name, current);
+        result
+    }
+
+    pub fn set_global(&mut self, name: &str, value: Value) {
+        self.scopes[0].insert(name.to_string(), value);
+    }
+
+    /// Whether a variable is set in any scope (null counts), as PowerShell's Get-Variable finds one.
+    pub fn has_var(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains_key(name))
+    }
+
+    /// Whether a variable is set in the innermost scope (a function's own, or the script's).
+    pub fn has_local(&self, name: &str) -> bool {
+        self.scopes.last().is_some_and(|s| s.contains_key(name))
+    }
+
+    /// Whether a variable is set in the outermost scope.
+    pub fn has_global(&self, name: &str) -> bool {
+        self.scopes[0].contains_key(name)
+    }
+
+    /// A variable of the outermost scope.
+    pub fn get_global(&self, name: &str) -> Value {
+        self.scopes[0].get(name).cloned().unwrap_or(Value::Null)
+    }
+
+    fn script_path(&self) -> Option<PathBuf> {
+        self.frames.iter().rev().find_map(|f| f.path.clone())
+    }
+
+    // Output
+
+    pub fn emit(&mut self, out: &mut Out, value: Value) {
+        match out {
+            Out::Capture(values) => values.push(value),
+            Out::Stream(stream) => {
+                if stream.error.is_some() {
+                    return;
+                }
+                // (A PowerShell command's list goes on as its items)
+                let items = match value {
+                    Value::List(items) if crate::value::powershell_text() => items,
+                    other => vec![other],
+                };
+                let Stream { rest, inner, error } = &mut **stream;
+                for item in items {
+                    if let Err(flow) = self.run_stages(rest, 0, Some(vec![item]), inner) {
+                        *error = Some(flow);
+                        break;
+                    }
+                }
+            }
+            Out::Discard => {}
+            Out::Print => {
+                let mut lines = Vec::new();
+                // (A translated PowerShell script shows its values as PowerShell does: objects as tables and the like)
+                if crate::value::powershell_text() {
+                    self.ps_format.windows = self.system.os() == "windows";
+                    lines = self.ps_format.lines(&value);
+                } else {
+                    value.display_lines(&mut lines);
+                }
+                for line in lines {
+                    // (PowerShell ends every value's text with a line end, text that ends its own line too)
+                    let line = if crate::value::powershell_text() { line + "\n" } else { with_line_end(line) };
+                    self.stdout.write(line.as_bytes());
+                    self.keep(&line);
+                }
+            }
+            Out::File(file) => {
+                let mut lines = Vec::new();
+                value.display_lines(&mut lines);
+                for line in lines {
+                    let _ = file.write_all(with_line_end(line).as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Writes text straight to the shell's output, as `print` does.
+    pub fn write_out(&self, text: &str) {
+        self.stdout.write(text.as_bytes());
+        self.keep(text);
+    }
+
+    /// Writes an error line, in red when the shell shows colors.
+    pub fn write_err(&self, text: &str) {
+        let line = if self.color { format!("\x1b[31m{text}\x1b[0m\n") } else { format!("{text}\n") };
+        self.stderr.write_err(line.as_bytes());
+        self.keep(&format!("{text}\n"));
+    }
+
+    pub fn write_err_raw(&self, text: &str) {
+        self.stderr.write_err(text.as_bytes());
+        self.keep(text);
+    }
+
+    /// Adds text to the transcript, when one is kept, without its colors.
+    fn keep(&self, text: &str) {
+        if let Some(mut file) = self.transcript.as_ref() {
+            let plain = crate::builtins::strip_colors(text);
+            let _ = file.write_all(plain.as_bytes());
+        }
+    }
+
+    /// Stops with `Flow::Interrupted` once Ctrl+C was pressed (or the job stopped), clearing it as it's seen.
+    pub(crate) fn check_interrupt(&self) -> Res<()> {
+        // (Read first: a write for every statement would cost each one)
+        if self.interrupted.load(Ordering::Relaxed) && self.interrupted.swap(false, Ordering::SeqCst) {
+            return Err(Flow::Interrupted);
+        }
+        Ok(())
+    }
+
+    // Running whole scripts and lines
+
+    /// Runs text as a script at the top level, saying any error, and gives its exit code.
+    pub fn run_source(&mut self, source: &str) -> i32 {
+        match crate::parser::parse(source) {
+            Ok(block) => self.run_top(&block),
+            Err(error) => {
+                self.write_err(&format!("proxsh: {error}"));
+                2
+            }
+        }
+    }
+
+    /// Runs a parsed script at the top level: an uncaught error is said, and `exit` ends it.
+    pub fn run_top(&mut self, block: &Block) -> i32 {
+        let mut out = Out::Print;
+        match self.run_block(block, &mut out) {
+            Ok(()) => self.status,
+            Err(flow) => self.finish(flow),
+        }
+    }
+
+    /// The line PowerShell leaves after the tables and lists it showed, once the script ends.
+    pub fn end_formatting(&mut self) {
+        let plain = self.ps_format.plain;
+        if std::mem::take(&mut self.ps_format).pending_blank {
+            self.write_out("\n");
+        }
+        self.ps_format.plain = plain;
+    }
+
+    fn finish(&mut self, flow: Flow) -> i32 {
+        match flow {
+            Flow::Exit(code) => code,
+            Flow::Interrupted => self.finish(Flow::Error(INTERRUPTED.into())),
+            Flow::Error(message) | Flow::Fail(message) => {
+                let place = match self.script_path() {
+                    Some(path) => {
+                        let map = self.frames.iter().rev().find(|f| f.path.is_some()).and_then(|f| f.lines.clone());
+                        format!(" ({}, line {})", path.display(), source_line(map.as_deref().map(Vec::as_slice), self.line))
+                    }
+                    None if self.line > 1 => format!(" (line {})", self.line),
+                    None => String::new(),
+                };
+                self.write_err(&format!("Error: {message}{place}"));
+                self.status = 1;
+                1
+            }
+            Flow::Return(_) => self.status,
+            Flow::Break | Flow::Continue => {
+                self.write_err("Error: break or continue outside a loop");
+                1
+            }
+        }
+    }
+
+    /// The arguments `$args`, `$1` ... give, as values, as a job's are given them.
+    pub fn set_arg_values(&mut self, args: Vec<Value>) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.args = args;
+        }
+    }
+
+    /// The arguments `$args`, `$1` ... give, as a script's are.
+    pub fn set_args(&mut self, args: Vec<String>) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.args = args.into_iter().map(Value::Str).collect();
+        }
+    }
+
+    /// Runs a line typed at the prompt in the outermost scope: an error is said and the prompt carries on; `exit`
+    /// gives its code.
+    pub fn run_interactive(&mut self, block: &Block) -> Option<i32> {
+        let mut out = Out::Print;
+        match self.run_block(block, &mut out) {
+            Ok(()) => None,
+            Err(Flow::Exit(code)) => Some(code),
+            Err(flow) => {
+                self.finish(flow);
+                None
+            }
+        }
+    }
+
+    /// Runs a script file (`.proxsh`, or `.ps1` translated) as the program's own, with these arguments.
+    pub fn run_file(&mut self, path: &Path, args: Vec<String>) -> i32 {
+        // (Whole, so $scriptdir is its folder however it was named)
+        let whole = normalize(&self.cwd.join(path));
+        let path = whole.as_path();
+        let (block, lines) = match load_script(path) {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                self.write_err(&format!("proxsh: {message}"));
+                return 2;
+            }
+        };
+        let scope = self.scopes.len() - 1;
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: args.into_iter().map(Value::Str).collect(), scope });
+        let powershell = is_powershell(path);
+        let was = crate::value::set_powershell_text(powershell);
+        let mut out = Out::Print;
+        let code = match self.run_block(&block, &mut out) {
+            // (A PowerShell script that ends without `exit` exits 0, as `pwsh -File` does, whatever its last command
+            // did: its programs' codes are $LASTEXITCODE, not the script's)
+            Ok(()) | Err(Flow::Return(_)) if powershell => 0,
+            Ok(()) => self.status,
+            Err(flow) => self.finish(flow),
+        };
+        self.end_formatting();
+        crate::value::set_powershell_text(was);
+        self.frames.pop();
+        code
+    }
+
+    /// Runs a script in this scope (as `source` does), its own path and arguments known to it as a script's are.
+    pub fn source_file(&mut self, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
+        let (block, lines) = load_script(path).map_err(Flow::Fail)?;
+        // (Sourced, it runs in its caller's scope: its script scope is the caller's)
+        let scope = self.frames.last().map_or(0, |f| f.scope);
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, scope });
+        let was = crate::value::set_powershell_text(is_powershell(path));
+        let result = match self.run_block(&block, out) {
+            Err(Flow::Return(_)) => Ok(()),
+            other => other,
+        };
+        crate::value::set_powershell_text(was);
+        self.frames.pop();
+        result
+    }
+
+    // Statements
+
+    pub fn run_block(&mut self, block: &Block, out: &mut Out) -> Res<()> {
+        for stmt in &block.stmts {
+            self.check_interrupt()?;
+            self.line = stmt.line;
+            self.run_stmt(stmt, out)?;
+        }
+        Ok(())
+    }
+
+    fn run_stmt(&mut self, stmt: &Stmt, out: &mut Out) -> Res<()> {
+        match &stmt.kind {
+            StmtKind::Chain(chain) => {
+                let (ok, last_ran) = self.run_chain(chain, out)?;
+                // (In PowerShell, only a program's exit code stops it: a command that failed, silenced or not, stops
+                // it only by $ErrorActionPreference)
+                let stops = !crate::value::powershell_text() || self.last_program;
+                if !ok && stops && self.status != 0 && self.options.errexit && last_ran == chain.rest.len() && !chain_negates(chain, last_ran) {
+                    return Err(Flow::Error(format!("a command failed with exit code {}", self.status)));
+                }
+                Ok(())
+            }
+            StmtKind::Let { target, op, value, global, script } => {
+                let (value, _) = self.chain_value(value)?;
+                let scope = if *script { Some(self.frames.last().map_or(0, |f| f.scope).min(self.scopes.len() - 1)) } else { global.then_some(0) };
+                self.assign(target, *op, value, scope)?;
+                self.status = 0;
+                Ok(())
+            }
+            StmtKind::Export { name, value } => {
+                let text = match value {
+                    Some(word) => self.word_text(word)?,
+                    None => self.get_var(name).to_text(),
+                };
+                self.set_env(name, text);
+                self.status = 0;
+                Ok(())
+            }
+            StmtKind::Unset(names) => {
+                for name in names {
+                    for scope in &mut self.scopes {
+                        scope.remove(name);
+                    }
+                    self.remove_env(name);
+                }
+                Ok(())
+            }
+            StmtKind::If { branches, otherwise } => {
+                for (cond, body) in branches {
+                    if self.condition(cond)? {
+                        return self.run_block(body, out);
+                    }
+                }
+                match otherwise {
+                    Some(body) => self.run_block(body, out),
+                    // (No branch ran: the `if` succeeded, as a shell's does, not failed by its last condition, which
+                    // made every script ending in `if $exitcode { exit $exitcode }` exit 1, 2026-12-10)
+                    None => {
+                        self.status = 0;
+                        Ok(())
+                    }
+                }
+            }
+            StmtKind::For { var, items, body } => {
+                let (items, _) = self.chain_value(items)?;
+                for item in items.into_items() {
+                    self.check_interrupt()?;
+                    self.set_var(var, item);
+                    match self.run_block(body, out) {
+                        Err(Flow::Break) => break,
+                        Err(Flow::Continue) | Ok(()) => {}
+                        Err(other) => return Err(other),
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::While { cond, body } => {
+                // (Its status is its body's last, or success when the body never ran, not the condition that ended it)
+                let mut status = 0;
+                while self.condition(cond)? {
+                    self.check_interrupt()?;
+                    let ran = self.run_block(body, out);
+                    status = self.status;
+                    match ran {
+                        Err(Flow::Break) => return Ok(()),
+                        Err(Flow::Continue) | Ok(()) => {}
+                        Err(other) => return Err(other),
+                    }
+                }
+                self.status = status;
+                Ok(())
+            }
+            StmtKind::Loop { body } => loop {
+                self.check_interrupt()?;
+                match self.run_block(body, out) {
+                    Err(Flow::Break) => return Ok(()),
+                    Err(Flow::Continue) | Ok(()) => {}
+                    Err(other) => return Err(other),
+                }
+            },
+            StmtKind::Switch { value, ignore_case, cases, default } => {
+                let (value, _) = self.chain_value(value)?;
+                let value = if *ignore_case { fold_case(value) } else { value };
+                for (matches, body) in cases {
+                    for candidate in matches {
+                        let candidate = self.eval(candidate)?;
+                        let candidate = if *ignore_case { fold_case(candidate) } else { candidate };
+                        if equals(&value, &candidate) {
+                            return self.run_block(body, out);
+                        }
+                    }
+                }
+                match default {
+                    Some(body) => self.run_block(body, out),
+                    None => {
+                        self.status = 0;
+                        Ok(())
+                    }
+                }
+            }
+            StmtKind::Fn(def) => {
+                self.functions.insert(def.name.clone(), def.clone());
+                Ok(())
+            }
+            StmtKind::Params(params) => {
+                let args = self.frames.last().map(|f| f.args.clone()).unwrap_or_default();
+                let rest = self.bind(params, args, "the script")?;
+                self.set_var("args", Value::List(rest));
+                Ok(())
+            }
+            StmtKind::Try { body, catch, finally } => {
+                self.error_status = None;
+                self.trying += 1;
+                let result = self.run_block(body, out);
+                self.trying -= 1;
+                let result = match result {
+                    Err(Flow::Error(message)) | Err(Flow::Fail(message)) => match catch {
+                        Some((name, handler)) => {
+                            self.caught = Some((message.clone(), self.line));
+                            // (A failed fetch's status, as PowerShell's $_.Exception.Response.StatusCode)
+                            let status = self.error_status.take().map_or(Value::Null, Value::Int);
+                            self.set_var("errorstatus", status);
+                            self.set_var(name, Value::Str(message));
+                            self.run_block(handler, out)
+                        }
+                        None => Err(Flow::Error(message)),
+                    },
+                    other => other,
+                };
+                match finally {
+                    Some(block) => {
+                        self.run_block(block, out)?;
+                        result
+                    }
+                    None => result,
+                }
+            }
+            StmtKind::Throw(chain) => {
+                let (value, _) = self.chain_value(chain)?;
+                let text = value.to_text();
+                if let Some((caught, line)) = &self.caught
+                    && *caught == text
+                {
+                    self.line = *line;
+                }
+                Err(Flow::Error(if text.is_empty() { "Stopped by throw".into() } else { text }))
+            }
+            StmtKind::Return(value) => {
+                let value = match value {
+                    Some(chain) => self.chain_value(chain)?.0,
+                    None => Value::Null,
+                };
+                Err(Flow::Return(value))
+            }
+            StmtKind::Exit(code) => {
+                let code = match code {
+                    Some(chain) => {
+                        let (value, _) = self.chain_value(chain)?;
+                        match value.as_int() {
+                            Some(n) => n as i32,
+                            None => return Err(Flow::Error(format!("exit needs a number, not '{}'", value.to_text()))),
+                        }
+                    }
+                    None => self.status,
+                };
+                Err(Flow::Exit(code))
+            }
+            StmtKind::Break => Err(Flow::Break),
+            StmtKind::Continue => Err(Flow::Continue),
+        }
+    }
+
+    fn assign(&mut self, target: &Target, op: AssignOp, value: Value, scope: Option<usize>) -> Res<()> {
+        // Which scope holds it: a change to part of a value changes it where it is, as PowerShell's objects do
+        let scope = if let Some(scope) = scope {
+            scope
+        } else if target.name == "exitcode" {
+            0
+        } else if target.path.is_empty() {
+            self.scopes.len() - 1
+        } else {
+            (0..self.scopes.len()).rev().find(|&i| self.scopes[i].contains_key(&target.name)).unwrap_or(self.scopes.len() - 1)
+        };
+        let mut indexes = Vec::new();
+        for accessor in &target.path {
+            indexes.push(match accessor {
+                Accessor::Field(name) => Value::Str(name.clone()),
+                Accessor::Index(expr) => self.eval(expr)?,
+            });
+        }
+        // (The value is taken from its scope to be changed in place, not copied, when that's where it's written back:
+        // adding to a long list is then quick)
+        let held_here = (0..self.scopes.len()).rev().find(|&i| self.scopes[i].contains_key(&target.name)) == Some(scope);
+        let current = if op == AssignOp::Set && target.path.is_empty() {
+            Value::Null
+        } else if held_here {
+            self.scopes[scope].get_mut(&target.name).map(std::mem::take).unwrap_or(Value::Null)
+        } else {
+            self.get_var(&target.name)
+        };
+        let mut root = current;
+        let result = set_path(&mut root, &indexes, op, value);
+        // (Put back even when the change failed, as it was taken out to be changed)
+        if result.is_ok() || held_here {
+            put(&mut self.scopes[scope], &target.name, root);
+        }
+        result
+    }
+
+    /// A chain that is one expression and nothing else: its expression.
+    fn lone_expr(chain: &Chain) -> Option<&Expr> {
+        match (chain.rest.is_empty(), chain.first.negate, chain.first.stages.as_slice()) {
+            (true, false, [Stage::Expr(expr)]) => Some(expr),
+            _ => None,
+        }
+    }
+
+    fn condition(&mut self, chain: &Chain) -> Res<bool> {
+        // (An expression decides by its value, with no output to keep)
+        if let Some(expr) = Self::lone_expr(chain) {
+            let ok = self.eval(expr)?.truthy();
+            self.status = if ok { 0 } else { 1 };
+            return Ok(ok);
+        }
+        let mut out = Out::Capture(Vec::new());
+        let (ok, _) = self.for_value(|shell| shell.run_chain(chain, &mut out))?;
+        Ok(ok)
+    }
+
+    /// A chain's value (its output: one value as itself, several as a list) and whether it succeeded.
+    /// The value is the output of the pipeline that ran last: `(exists x) || "default"` is "default" when it fails.
+    /// Runs what gives a value (a variable's, a condition's, a string's part): errors sent to the output around it
+    /// go to the terminal instead, so `let json = cargo metadata` in a block run with `2>&1` holds only cargo's
+    /// output, as PowerShell keeps a program's errors out of what's assigned.
+    fn for_value<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let errs = self.errs;
+        if errs == ErrTo::Out {
+            self.errs = ErrTo::Term;
+        }
+        let result = run(self);
+        self.errs = errs;
+        result
+    }
+
+    pub fn chain_value(&mut self, chain: &Chain) -> Res<(Value, bool)> {
+        if let Some(expr) = Self::lone_expr(chain) {
+            let value = self.eval(expr)?;
+            let ok = value.truthy();
+            self.status = if ok { 0 } else { 1 };
+            return Ok((value, ok));
+        }
+        let take = |shell: &mut Self, pipeline: &Pipeline| -> Res<(Value, bool)> {
+            let mut out = Out::Capture(Vec::new());
+            let ok = shell.for_value(|shell| shell.run_pipeline(pipeline, &mut out))?;
+            let Out::Capture(values) = out else { unreachable!("captured") };
+            Ok((collapse(values), ok))
+        };
+        let (mut value, mut ok) = take(self, &chain.first)?;
+        for (op, pipeline) in &chain.rest {
+            if (*op == ChainOp::And) == ok {
+                (value, ok) = take(self, pipeline)?;
+            }
+        }
+        Ok((value, ok))
+    }
+
+    /// Runs a chain, giving whether it succeeded and which of its pipelines ran last. A value in a chain (`$x > 2
+    /// && ...`) is output only when it is the last part run, so a test's true or false isn't shown with the rest.
+    fn run_chain(&mut self, chain: &Chain, out: &mut Out) -> Res<(bool, usize)> {
+        if chain.rest.is_empty() {
+            return Ok((self.run_pipeline(&chain.first, out)?, 0));
+        }
+        let mut held: Option<Vec<Value>> = None;
+        let run = |shell: &mut Self, pipeline: &Pipeline, out: &mut Out, held: &mut Option<Vec<Value>>| -> Res<bool> {
+            *held = None;
+            if matches!(pipeline.stages.as_slice(), [Stage::Expr(_)]) {
+                let mut captured = Out::Capture(Vec::new());
+                let ok = shell.run_pipeline(pipeline, &mut captured)?;
+                let Out::Capture(values) = captured else { unreachable!("captured") };
+                *held = Some(values);
+                Ok(ok)
+            } else {
+                shell.run_pipeline(pipeline, out)
+            }
+        };
+        let mut ok = run(self, &chain.first, out, &mut held)?;
+        let mut last = 0;
+        for (i, (op, pipeline)) in chain.rest.iter().enumerate() {
+            let go = match op {
+                ChainOp::And => ok,
+                ChainOp::Or => !ok,
+            };
+            if go {
+                ok = run(self, pipeline, out, &mut held)?;
+                last = i + 1;
+            }
+        }
+        // (A list a line gives puts out its items, as PowerShell's output does, so a function's lines make one list)
+        for value in held.unwrap_or_default() {
+            match value {
+                Value::List(items) => items.into_iter().for_each(|item| self.emit(out, item)),
+                other => self.emit(out, other),
+            }
+        }
+        Ok((ok, last))
+    }
+
+    // Pipelines
+
+    fn run_pipeline(&mut self, pipeline: &Pipeline, out: &mut Out) -> Res<bool> {
+        self.run_stages(pipeline, 0, None, out)
+    }
+
+    /// Runs a pipeline's stages from `i`, given what the stage before put out.
+    fn run_stages(&mut self, pipeline: &Pipeline, mut i: usize, mut input: Option<Vec<Value>>, out: &mut Out) -> Res<bool> {
+        let count = pipeline.stages.len();
+        let mut ok = true;
+        // (An earlier command that failed, and whether it was a program's: PowerShell's $? is False after a pipeline
+        // any of whose commands failed, not only its last, 2026-12-10)
+        let mut earlier_failed: Option<bool> = None;
+        while i < count {
+            match &pipeline.stages[i] {
+                Stage::Expr(expr) => {
+                    // (A command in parentheses that puts out nothing puts out nothing, as in PowerShell, not one null:
+                    // a function's `(save ...)` line made its output a list with a null before its value, 2026-12-10)
+                    let (value, nothing) = match expr {
+                        Expr::Sub(block) => {
+                            let mut captured = Out::Capture(Vec::new());
+                            self.for_value(|shell| shell.run_block(block, &mut captured))?;
+                            let Out::Capture(values) = captured else { unreachable!("captured") };
+                            let nothing = values.is_empty();
+                            (collapse(values), nothing)
+                        }
+                        _ => (self.eval(expr)?, false),
+                    };
+                    ok = value.truthy();
+                    // (In PowerShell a value put out succeeds, whatever it is: $? stays True after $false)
+                    self.status = if ok || crate::value::powershell_text() { 0 } else { 1 };
+                    if i + 1 == count {
+                        if !nothing {
+                            self.emit(out, value);
+                        }
+                    } else if matches!(value, Value::Null) && crate::value::powershell_text() && Self::holds_value(expr) && !Self::drops_nulls(&pipeline.stages[i + 1]) {
+                        // (2026-12-10: PowerShell pipes a variable, field or index holding $null on as one $null,
+                        // where a command putting out nothing, `@()` or `$()` pipe nothing; `$x | ForEach-Object`
+                        // with $x null ran nothing)
+                        input = Some(vec![Value::Null]);
+                    } else {
+                        input = Some(value.into_items());
+                    }
+                    i += 1;
+                }
+                Stage::Command(_) => {
+                    // A run of programs is started together, piped to each other; anything else runs on its own
+                    let mut resolved = Vec::new();
+                    let mut j = i;
+                    while j < count {
+                        let Stage::Command(command) = &pipeline.stages[j] else { break };
+                        let target = self.resolve(command)?;
+                        let program = matches!(target, Target2::Program(_));
+                        if !resolved.is_empty() && !program {
+                            break;
+                        }
+                        resolved.push((command, target));
+                        j += 1;
+                        if !program {
+                            break;
+                        }
+                    }
+                    let last = j == count;
+                    // (A command of the shell's own followed only by `each`es sends each value on as it comes, as
+                    // PowerShell's pipeline does: a Publish's long test run showed nothing until it ended, 2026-12-10)
+                    if !last
+                        && resolved.len() == 1
+                        && !matches!(resolved[0].1, Target2::Program(_))
+                        && self.function("each").is_none()
+                        && pipeline.stages[j..].iter().all(|s| matches!(s, Stage::Command(c) if Self::per_item(c)))
+                    {
+                        let (command, target) = resolved.pop().expect("one");
+                        let taken = std::mem::replace(out, Out::Discard);
+                        let rest = Pipeline { negate: false, stages: pipeline.stages[j..].to_vec() };
+                        let mut streaming = Out::Stream(Box::new(Stream { rest, inner: taken, error: None }));
+                        let ran = self.run_internal(command, target, input.take(), &mut streaming);
+                        let Out::Stream(stream) = streaming else { unreachable!("streamed") };
+                        *out = stream.inner;
+                        if let Some(flow) = stream.error {
+                            return Err(flow);
+                        }
+                        // (The pipeline succeeds as its last command did, and in PowerShell fails when any did)
+                        let ok = ran?;
+                        if !ok && crate::value::powershell_text() {
+                            self.status = 1;
+                            return Ok(false);
+                        }
+                        self.status = 0;
+                        return Ok(true);
+                    }
+                    let mut captured = Out::Capture(Vec::new());
+                    let stage_out: &mut Out = if last { out } else { &mut captured };
+                    let ran = if resolved.len() == 1 && !matches!(resolved[0].1, Target2::Program(_)) {
+                        let (command, target) = resolved.pop().expect("one");
+                        self.run_internal(command, target, input.take(), stage_out)
+                    } else {
+                        self.run_programs(resolved, input.take(), stage_out)
+                    };
+                    ok = match ran {
+                        Ok(ok) => ok,
+                        // (What a stage put out before it stopped still goes down the pipeline, as PowerShell's does
+                        // as it goes: a failed test run's output was lost from Publish's log, 2026-12-10)
+                        Err(stop) => {
+                            if let Out::Capture(values) = captured
+                                && !values.is_empty()
+                            {
+                                let _ = self.run_stages(pipeline, j, Some(values), out);
+                            }
+                            return Err(stop);
+                        }
+                    };
+                    if !last {
+                        let Out::Capture(values) = captured else { unreachable!("captured") };
+                        input = Some(values);
+                        if !ok && earlier_failed.is_none() {
+                            earlier_failed = Some(self.last_program);
+                        }
+                    }
+                    i = j;
+                }
+            }
+        }
+        if let Some(program) = earlier_failed
+            && ok
+            && crate::value::powershell_text()
+        {
+            ok = false;
+            self.status = 1;
+            self.last_program = program;
+        }
+        if pipeline.negate {
+            ok = !ok;
+            self.status = if ok { 0 } else { 1 };
+        }
+        Ok(ok)
+    }
+
+    /// Whether an expression is a value held (a variable, or a field or item of a value), which PowerShell pipes on
+    /// as one `$null` when it's null; not a command's output, nor `$input` (an enumerator, empty when nothing came).
+    fn holds_value(expr: &Expr) -> bool {
+        match expr {
+            Expr::Var(var) => var.name != "input",
+            Expr::Access(..) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a stage is one whose PowerShell cmdlet leaves `$null` out (Select-Object's -First, -Last, -Skip and
+    /// -ExpandProperty, and Sort-Object), which the translation also uses where nulls are kept (a list's Insert and
+    /// Sort, ForEach-Object's member), so the null isn't sent.
+    fn drops_nulls(stage: &Stage) -> bool {
+        let Stage::Command(command) = stage else { return false };
+        matches!(command.name.parts.as_slice(), [WordPart::Text { text, .. }] if matches!(text.as_str(), "first" | "last" | "skip" | "sort" | "get")) && !command.program
+    }
+
+    /// Whether a command works on each value by itself, so values can go to it one at a time: `each` with a block.
+    fn per_item(command: &Command) -> bool {
+        let named = matches!(command.name.parts.as_slice(), [WordPart::Text { text, .. }] if text == "each");
+        named && command.args.len() == 1 && command.redirects.is_empty() && !command.program
+    }
+
+    /// What a command's name names.
+    fn resolve(&mut self, command: &Command) -> Res<Target2> {
+        let name = self.word_text(&command.name)?;
+        if !command.program {
+            // (A program a Pester test mocks is the mock, as a function of its name)
+            #[cfg(feature = "pester")]
+            if self.function(&name).is_none()
+                && let Some(def) = crate::pester::mocked_program(self, &name)
+            {
+                return Ok(Target2::Function(def));
+            }
+            if let Some(def) = self.function(&name) {
+                return Ok(Target2::Function(def));
+            }
+            if let Some(builtin) = builtins::find(&name) {
+                return Ok(Target2::Builtin(name, builtin));
+            }
+        }
+        let lower = name.to_lowercase();
+        let path_text = self.env_var("PATH").unwrap_or_default().to_string();
+        if lower.ends_with(".proxsh") || lower.ends_with(".ps1") {
+            let path = if name.contains('/') || name.contains('\\') {
+                Some(self.path(&name))
+            } else {
+                self.system.find(&name, &path_text, &self.cwd).map(PathBuf::from).or_else(|| {
+                    let here = self.cwd.join(&name);
+                    here.is_file().then_some(here)
+                })
+            };
+            return match path {
+                Some(path) if path.is_file() => Ok(Target2::Script(path)),
+                _ => Ok(Target2::Missing(name)),
+            };
+        }
+        match self.system.find(&name, &path_text, &self.cwd) {
+            Some(program) if program.to_lowercase().ends_with(".ps1") => Ok(Target2::Script(PathBuf::from(program))),
+            Some(program) => Ok(Target2::Program(program)),
+            None if !command.program && self.autoload(&name) => match self.function(&name) {
+                Some(def) => Ok(Target2::Function(def)),
+                None => Ok(Target2::Missing(name)),
+            },
+            None => Ok(Target2::Missing(name)),
+        }
+    }
+
+    /// A function by its name, or by its name in any case (as PowerShell's are found).
+    pub fn function(&self, name: &str) -> Option<Rc<FnDef>> {
+        self.functions.get(name).cloned().or_else(|| self.functions.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, d)| d.clone()))
+    }
+
+    /// Loads the PowerShell module (from the PSModulePath's folders) that defines a function of this name, as
+    /// PowerShell loads a module the first time one of its commands is used. Whether one did.
+    pub fn autoload(&mut self, name: &str) -> bool {
+        if !name.contains('-') {
+            return false;
+        }
+        // (Its folders divided as the computer the shell runs on divides them, as ps-modules reads them)
+        let separator = self.system.path_style().list_separator();
+        let roots: Vec<PathBuf> = self.env_var("PSModulePath").unwrap_or_default().split(separator).filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        let wanted = format!("function {}", name.to_lowercase());
+        for root in roots {
+            let Ok(modules) = std::fs::read_dir(&root) else { continue };
+            for module in modules.flatten() {
+                let mut files: Vec<PathBuf> = Vec::new();
+                for dir in std::iter::once(module.path()).chain(std::fs::read_dir(module.path()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir())) {
+                    files.extend(std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("psm1"))));
+                }
+                for file in files {
+                    if self.loaded_modules.contains(&file) {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&file) else { continue };
+                    if !text.to_lowercase().contains(&wanted) {
+                        continue;
+                    }
+                    self.loaded_modules.push(file.clone());
+                    let mut out = Out::Discard;
+                    if self.source_file(&file, Vec::new(), &mut out).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Runs a built-in command, function or script, with its redirections.
+    fn run_internal(&mut self, command: &Command, target: Target2, input: Option<Vec<Value>>, out: &mut Out) -> Res<bool> {
+        let (args, bare) = self.marked_args(&command.args)?;
+        let redirects = self.redirects(command)?;
+        let input = match &redirects.stdin {
+            Some(path) => Some(read_input_file(path)?),
+            None => input,
+        };
+        let mut file_out;
+        let out: &mut Out = match &redirects.stdout {
+            Some((path, append)) if path == Path::new("/dev/null") => {
+                let _ = append;
+                file_out = Out::Discard;
+                &mut file_out
+            }
+            Some((path, append)) => {
+                file_out = Out::File(open_output(path, *append)?);
+                &mut file_out
+            }
+            None => out,
+        };
+        let name = match &target {
+            Target2::Builtin(name, _) => name.clone(),
+            Target2::Function(def) => def.name.clone(),
+            Target2::Script(path) => crate::value::path_text(path),
+            Target2::Missing(name) => name.clone(),
+            Target2::Program(p) => p.clone(),
+        };
+        // (What runs inside it sends its errors where this command's go)
+        let errs = self.errs;
+        if redirects.stderr_file.is_none() {
+            self.errs = redirects.stderr;
+        }
+        let result = match target {
+            Target2::Builtin(name, run) => {
+                // (A built-in command succeeds unless it says otherwise, as exists does)
+                self.status = 0;
+                builtins::invoke(self, run, builtins::Call { name, args, bare, input }, out)
+            }
+            Target2::Function(def) => self.call_function(&def, args, input, out),
+            Target2::Script(path) => self.call_script(&path, args, out),
+            Target2::Missing(name) => {
+                self.errs = errs;
+                self.status = 127;
+                // (In a try, a translated script's missing command stops it, as PowerShell's does, 2026-12-10: a
+                // Pester test calling a missing command passed)
+                if self.trying > 0 && crate::value::powershell_text() {
+                    return Err(Flow::Error(not_recognized(&name)));
+                }
+                let message = format!("{name}: command not found");
+                return self.failed(&name, message, &redirects, out, 127);
+            }
+            Target2::Program(_) => unreachable!("programs run together"),
+        };
+        self.errs = errs;
+        self.last_program = false;
+        match result {
+            Ok(()) => Ok(self.status == 0),
+            Err(Flow::Fail(message)) => self.failed(&name, message, &redirects, out, 1),
+            Err(Flow::Error(message)) if redirects.stderr == ErrTo::Null && matches!(command_kind(&name, self), Kind::Builtin) => {
+                let _ = message;
+                self.status = 1;
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// A command failed: say so where its errors go, and stop when told to.
+    fn failed(&mut self, name: &str, message: String, redirects: &Redirects, out: &mut Out, code: i32) -> Res<bool> {
+        self.status = code;
+        let builtin = builtins::find(name).is_some();
+        let text = if builtin && !message.starts_with(&format!("{name}:")) { format!("{name}: {message}") } else { message };
+        // (`error`'s message is the script's own, as Write-Error's is)
+        let text = if name == "error" { text.strip_prefix("error: ").map(str::to_string).unwrap_or(text) } else { text };
+        match redirects.stderr {
+            ErrTo::Null => return Ok(false),
+            ErrTo::Out => {
+                self.emit(out, Value::Str(text));
+                return Ok(false);
+            }
+            ErrTo::Term => {}
+        }
+        if self.options.stop_on_error || (self.options.errexit && !crate::value::powershell_text()) {
+            return Err(Flow::Error(text));
+        }
+        match &redirects.stderr_file {
+            Some((path, append)) => {
+                let mut file = open_output(path, *append)?;
+                let _ = writeln!(file, "{text}");
+            }
+            None => self.write_err(&text),
+        }
+        Ok(false)
+    }
+
+    /// Runs programs piped one to the next, the first reading `input`, the last writing to `out`.
+    fn run_programs(&mut self, commands: Vec<(&Command, Target2)>, input: Option<Vec<Value>>, out: &mut Out) -> Res<bool> {
+        let mut spawns = Vec::new();
+        let mut all_redirects = Vec::new();
+        for (command, target) in &commands {
+            let Target2::Program(program) = target else { unreachable!("only programs") };
+            let args = self.args(&command.args)?;
+            let mut texts = Vec::new();
+            for arg in args {
+                program_args(arg, &mut texts);
+            }
+            spawns.push(self.spawn(program.clone(), texts));
+            all_redirects.push(self.redirects(command)?);
+        }
+        let count = spawns.len();
+        let mut stdins = Vec::new();
+        let mut stdouts = Vec::new();
+        let mut stderrs = Vec::new();
+        let mut first_in = Some(match (&all_redirects[0].stdin, input) {
+            (Some(path), _) => Input::File(std::fs::File::open(path).map_err(|e| Flow::Fail(format!("{}: {e}", path.display())))?),
+            (None, Some(values)) => Input::Bytes(values_text(&values).into_bytes()),
+            (None, None) if self.stdin => Input::Inherit,
+            (None, None) => Input::Null,
+        });
+        let mut capture_reader = None;
+        let mut next_in: Option<Input> = None;
+        for (i, redirects) in all_redirects.iter().enumerate() {
+            let stdin = if i == 0 { first_in.take().expect("first input") } else { next_in.take().expect("piped input") };
+            let (stdout, pipe_out) = if let Some((path, append)) = &redirects.stdout {
+                (output_file(path, *append)?, None)
+            } else if i + 1 < count {
+                let (reader, writer) = std::io::pipe().map_err(|e| Flow::Fail(e.to_string()))?;
+                next_in = Some(Input::Pipe(reader));
+                (Output::Pipe(writer), None)
+            } else {
+                match out {
+                    Out::Print => (self.stdout.output(), None),
+                    Out::Discard => (Output::Null, None),
+                    Out::File(file) => (Output::File(file.try_clone().map_err(|e| Flow::Fail(e.to_string()))?), None),
+                    Out::Capture(_) | Out::Stream(_) => {
+                        let (reader, writer) = std::io::pipe().map_err(|e| Flow::Fail(e.to_string()))?;
+                        capture_reader = Some(reader);
+                        let copy = writer.try_clone().map_err(|e| Flow::Fail(e.to_string()))?;
+                        (Output::Pipe(writer), Some(copy))
+                    }
+                }
+            };
+            if i + 1 < count && redirects.stdout.is_some() {
+                next_in = Some(Input::Null);
+            }
+            let stderr = match redirects.stderr {
+                ErrTo::Null => Output::Null,
+                ErrTo::Out => match (&stdout, pipe_out) {
+                    (_, Some(copy)) => Output::Pipe(copy),
+                    (Output::Pipe(p), None) => Output::Pipe(p.try_clone().map_err(|e| Flow::Fail(e.to_string()))?),
+                    (Output::File(f), None) => Output::File(f.try_clone().map_err(|e| Flow::Fail(e.to_string()))?),
+                    (Output::Null, None) => Output::Null,
+                    (_, None) => self.stdout.output(),
+                },
+                ErrTo::Term => match &redirects.stderr_file {
+                    Some((path, append)) => output_file(path, *append)?,
+                    None => match &self.stderr {
+                        Term::Process => Output::Inherit,
+                        Term::Writer(w) => Output::Shared(w.clone()),
+                    },
+                },
+            };
+            stdins.push(stdin);
+            stdouts.push(stdout);
+            stderrs.push(stderr);
+        }
+        let system = self.system.clone();
+        let mut codes = vec![0; count];
+        let mut captured = Vec::new();
+        let streaming = matches!(out, Out::Stream(_));
+        std::thread::scope(|scope| {
+            let streamed = if streaming { capture_reader.take() } else { None };
+            let reader = capture_reader.take().map(|mut reader| {
+                scope.spawn(move || {
+                    let mut bytes = Vec::new();
+                    let _ = reader.read_to_end(&mut bytes);
+                    bytes
+                })
+            });
+            let mut handles = Vec::new();
+            for ((spawn, (stdin, stdout)), stderr) in spawns.iter().zip(stdins.into_iter().zip(stdouts)).zip(stderrs) {
+                let system = system.clone();
+                handles.push(scope.spawn(move || system.run(spawn, stdin, stdout, stderr)));
+            }
+            // (Streamed: each line sent on as the programs write it)
+            if let Some(reader) = streamed {
+                let mut lines = std::io::BufRead::split(std::io::BufReader::new(reader), b'\n');
+                while let Some(Ok(line)) = lines.next() {
+                    let line = String::from_utf8_lossy(&line);
+                    self.emit(out, Value::Str(line.strip_suffix('\r').unwrap_or(&line).to_string()));
+                }
+            }
+            for (i, handle) in handles.into_iter().enumerate() {
+                codes[i] = match handle.join() {
+                    Ok(Ok(code)) => code,
+                    Ok(Err(error)) => {
+                        self.write_err(&format!("{}: {error}", spawns[i].program));
+                        if error.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
+                    }
+                    Err(_) => 1,
+                };
+            }
+            if let Some(reader) = reader {
+                captured = reader.join().unwrap_or_default();
+            }
+        });
+        if matches!(out, Out::Capture(_) | Out::Stream(_)) && !captured.is_empty() {
+            let text = String::from_utf8_lossy(&captured).into_owned();
+            for line in text.lines() {
+                self.emit(out, Value::Str(line.strip_suffix('\r').unwrap_or(line).to_string()));
+            }
+        }
+        let code = *codes.last().unwrap_or(&0);
+        self.status = code;
+        self.last_program = true;
+        self.set_global("exitcode", Value::Int(code as i64));
+        Ok(code == 0)
+    }
+
+    // Functions and scripts
+
+    fn call_function(&mut self, def: &FnDef, args: Vec<Value>, input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
+        if self.calls >= MOST_CALLS {
+            return Err(Flow::Error(format!("{}: functions called each other more than {MOST_CALLS} deep", def.name)));
+        }
+        self.scopes.push(HashMap::new());
+        self.calls += 1;
+        let options = self.options;
+        let result = (|| {
+            let rest = self.bind(&def.params, args, &def.name)?;
+            self.set_var("args", Value::List(rest));
+            self.set_var("input", Value::List(input.unwrap_or_default()));
+            self.status = 0;
+            self.unrolled(out, |shell, out| match shell.function_body(def, out) {
+                Ok(()) => Ok(()),
+                Err(Flow::Return(value)) => {
+                    if !matches!(value, Value::Null) {
+                        shell.emit(out, value);
+                    }
+                    Ok(())
+                }
+                Err(Flow::Break | Flow::Continue) => Err(Flow::Error("break or continue outside a loop".into())),
+                Err(other) => Err(other),
+            })
+        })();
+        self.calls -= 1;
+        self.scopes.pop();
+        // (A PowerShell function's preferences are its own too)
+        if crate::value::powershell_text() {
+            self.options = options;
+        }
+        result
+    }
+
+    /// A function's body run, or the Pester mock standing in for it while a test mocks it.
+    fn function_body(&mut self, def: &FnDef, out: &mut Out) -> Res<()> {
+        #[cfg(feature = "pester")]
+        if let Some(result) = crate::pester::run_mock(self, def, out) {
+            return result;
+        }
+        self.run_block(&def.body, out)
+    }
+
+    /// Binds arguments to parameters in the innermost scope: `--name value` (or `-Name value`, any case) by name,
+    /// switches when named, the rest in order. Gives what no parameter took.
+    fn bind(&mut self, params: &[Param], args: Vec<Value>, what: &str) -> Res<Vec<Value>> {
+        let mut bound: Vec<Option<Value>> = vec![None; params.len()];
+        let mut positional = Vec::new();
+        let mut args = args.into_iter();
+        let named = |text: &str| -> Option<usize> {
+            let name = text.strip_prefix("--").or_else(|| text.strip_prefix('-'))?;
+            let name = name.split(':').next().unwrap_or(name);
+            params.iter().position(|p| p.name.eq_ignore_ascii_case(name) || p.name.replace('-', "").eq_ignore_ascii_case(&name.replace('-', "")))
+        };
+        while let Some(arg) = args.next() {
+            let found = match &arg {
+                Value::Str(text) if text.starts_with('-') && !text.starts_with("---") => named(text),
+                _ => None,
+            };
+            match found {
+                Some(i) if params[i].switch => {
+                    let text = arg.to_text();
+                    bound[i] = Some(Value::Bool(match text.split_once(':') {
+                        Some((_, value)) => !matches!(value.trim_start_matches('$').to_lowercase().as_str(), "false" | "0"),
+                        None => true,
+                    }));
+                }
+                // (-Name:value, as PowerShell's: the value is after the colon)
+                Some(i) if arg.to_text().contains(':') => {
+                    let text = arg.to_text();
+                    bound[i] = Some(Value::Str(text.split_once(':').map(|(_, v)| v.to_string()).unwrap_or_default()));
+                }
+                Some(i) => match args.next() {
+                    Some(value) => bound[i] = Some(value),
+                    None => return Err(Flow::Error(format!("{what}: --{} needs a value", params[i].name))),
+                },
+                None => positional.push(arg),
+            }
+        }
+        let mut positional = positional.into_iter();
+        for (i, param) in params.iter().enumerate() {
+            if bound[i].is_none() && !param.switch {
+                bound[i] = positional.next();
+            }
+        }
+        // ($psbound: the parameters given, by name, as PowerShell's $PSBoundParameters)
+        let mut given = Map::new();
+        for (i, param) in params.iter().enumerate() {
+            let value = match bound[i].take() {
+                Some(value) => {
+                    given.insert(param.name.clone(), value.clone());
+                    value
+                }
+                None if param.switch => Value::Bool(false),
+                None => match &param.default {
+                    Some(expr) => self.eval(expr)?,
+                    None => Value::Null,
+                },
+            };
+            self.set_var(&param.name, value);
+        }
+        self.set_var("psbound", Value::Map(given));
+        Ok(positional.collect())
+    }
+
+    fn call_script(&mut self, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
+        if self.calls >= MOST_CALLS {
+            return Err(Flow::Error(format!("{}: scripts called each other more than {MOST_CALLS} deep", path.display())));
+        }
+        let (block, lines) = match load_script(path) {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                return match self.untranslated_pwsh(path) {
+                    Some(pwsh) => self.run_with_pwsh(pwsh, path, args, out),
+                    None => Err(Flow::Fail(message)),
+                };
+            }
+        };
+        let map = lines.clone();
+        self.scopes.push(HashMap::new());
+        let scope = self.scopes.len() - 1;
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, scope });
+        self.calls += 1;
+        let line = self.line;
+        self.status = 0;
+        let powershell = is_powershell(path);
+        let was = crate::value::set_powershell_text(powershell);
+        // (A PowerShell script's $ErrorActionPreference and the like are its own, as PowerShell keeps them)
+        let options = self.options;
+        // (A script's `return $x` puts out $x, as a function's does)
+        let result = self.unrolled(out, |shell, out| match shell.run_block(&block, out) {
+            Err(Flow::Return(value)) => {
+                if !matches!(value, Value::Null) {
+                    shell.emit(out, value);
+                }
+                Ok(())
+            }
+            other => other,
+        });
+        if powershell {
+            self.options = options;
+            // (A PowerShell script run from Proxy Terminal's own ends its formatting as it ends)
+            if !was {
+                self.end_formatting();
+            }
+        }
+        crate::value::set_powershell_text(was);
+        self.calls -= 1;
+        self.scopes.pop();
+        self.frames.pop();
+        let result = match result {
+            Ok(()) | Err(Flow::Return(_)) => Ok(()),
+            Err(Flow::Exit(code)) => {
+                self.status = code;
+                self.set_global("exitcode", Value::Int(code as i64));
+                Ok(())
+            }
+            Err(Flow::Error(message)) => Err(Flow::Error(format!("{message} ({}, line {})", path.display(), source_line(map.as_deref().map(Vec::as_slice), self.line)))),
+            Err(other) => Err(other),
+        };
+        self.line = line;
+        result
+    }
+
+    /// PowerShell, when it's installed and this is a PowerShell script its translator refuses (one using Pester, say),
+    /// so a translated script can still call it, as a program running a script uses PowerShell for one it can't
+    /// translate (2026-12-10: a Publish run by Proxy Terminal failed calling its Pester tests' script).
+    fn untranslated_pwsh(&self, path: &Path) -> Option<String> {
+        if !is_powershell(path) {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        crate::translate::powershell(&text).is_err().then_some(())?;
+        let path_text = self.env_var("PATH").unwrap_or_default().to_string();
+        self.system.find("pwsh", &path_text, &self.cwd)
+    }
+
+    /// Runs a script with PowerShell, its output and exit code as a called script's: the code is $LASTEXITCODE, and
+    /// doesn't stop a script for `set -e`, as a script's doesn't in PowerShell.
+    fn run_with_pwsh(&mut self, pwsh: String, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
+        let mut texts = vec!["-NoProfile".to_string(), "-File".to_string(), crate::value::path_text(path)];
+        for arg in args {
+            program_args(arg, &mut texts);
+        }
+        let spawn = self.spawn(pwsh, texts);
+        let stdin = if self.stdin { Input::Inherit } else { Input::Null };
+        let code = self.run_one(&spawn, stdin, out)?;
+        self.status = code;
+        self.last_program = false;
+        self.set_global("exitcode", Value::Int(code as i64));
+        Ok(())
+    }
+
+    /// Runs a block value with `$it` set, as `where` and `each` do, giving its output.
+    pub fn run_with_it(&mut self, block: &Block, it: Value) -> Res<Vec<Value>> {
+        let mut out = Out::Capture(Vec::new());
+        // (The block is run for its value: its last command's status isn't the status of the command running it)
+        let status = self.status;
+        let result = self.with_it(it, |shell| shell.run_block(block, &mut out));
+        self.status = status;
+        match result {
+            Ok(()) => {}
+            Err(Flow::Return(value)) => {
+                if let Out::Capture(values) = &mut out
+                    && !matches!(value, Value::Null)
+                {
+                    values.push(value);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+        let Out::Capture(values) = out else { unreachable!("captured") };
+        Ok(values)
+    }
+
+    /// Runs a block value, its output going to `out`, as `each` does as the pipeline's last command.
+    /// Runs with `$it` set, as it was after. A block runs in the scope it's in (its variables stay, as PowerShell's
+    /// ForEach-Object and Where-Object blocks' do), only `$it` its own.
+    fn with_it<T>(&mut self, it: Value, run: impl FnOnce(&mut Self) -> T) -> T {
+        let last = self.scopes.len() - 1;
+        let before = self.scopes[last].insert("it".to_string(), it);
+        let result = run(self);
+        let last = self.scopes.len() - 1;
+        match before {
+            Some(value) => self.scopes[last].insert("it".to_string(), value),
+            None => self.scopes[last].remove("it"),
+        };
+        result
+    }
+
+    pub fn run_block_with_it(&mut self, block: &Block, it: Value, out: &mut Out) -> Res<()> {
+        self.unrolled(out, |shell, out| match shell.with_it(it, |shell| shell.run_block(block, out)) {
+            Err(Flow::Return(value)) => {
+                if !matches!(value, Value::Null) {
+                    shell.emit(out, value);
+                }
+                Ok(())
+            }
+            other => other,
+        })
+    }
+
+    /// Runs PowerShell code whose output is a command's: a list it puts out goes on as its items, as PowerShell's
+    /// output does, so `@(F)` of a function returning a list of paths holds the paths, not one list (2026-12-10: a
+    /// Publish read every changed file as one and incremented the wrong crate's version). `return ,$x` (`[$x]`)
+    /// keeps a list whole. Proxy Terminal's own code puts out a list as one value.
+    fn unrolled(&mut self, out: &mut Out, run: impl FnOnce(&mut Self, &mut Out) -> Res<()>) -> Res<()> {
+        if !crate::value::powershell_text() || !matches!(out, Out::Capture(_)) {
+            return run(self, out);
+        }
+        let mut inner = Out::Capture(Vec::new());
+        let result = run(self, &mut inner);
+        let Out::Capture(values) = inner else { unreachable!("captured") };
+        for value in values {
+            match value {
+                Value::List(items) => items.into_iter().for_each(|item| self.emit(out, item)),
+                other => self.emit(out, other),
+            }
+        }
+        result
+    }
+
+    /// Runs a command named by a value with arguments, as `run` does.
+    pub fn run_named(&mut self, name: &str, args: Vec<Value>, bare: Vec<bool>, input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
+        let command = Command {
+            name: Word { parts: vec![WordPart::Text { text: name.to_string(), bare: false }] },
+            args: Vec::new(),
+            redirects: Vec::new(),
+            program: false,
+        };
+        let target = self.resolve(&command)?;
+        match target {
+            Target2::Builtin(name, run) => {
+                self.status = 0;
+                builtins::invoke(self, run, builtins::Call { name, args, bare, input }, out)
+            }
+            Target2::Function(def) => self.call_function(&def, args, input, out),
+            Target2::Script(path) => self.call_script(&path, args, out),
+            Target2::Missing(name) => {
+                self.status = 127;
+                fail(format!("{name}: command not found"))
+            }
+            Target2::Program(program) => {
+                let mut texts = Vec::new();
+                for arg in args {
+                    program_args(arg, &mut texts);
+                }
+                let spawn = self.spawn(program, texts);
+                let stdin = match input {
+                    Some(values) => Input::Bytes(values_text(&values).into_bytes()),
+                    None if self.stdin => Input::Inherit,
+                    None => Input::Null,
+                };
+                let code = self.run_one(&spawn, stdin, out)?;
+                self.status = code;
+                self.set_global("exitcode", Value::Int(code as i64));
+                Ok(())
+            }
+        }
+    }
+
+    fn run_one(&mut self, spawn: &Spawn, stdin: Input, out: &mut Out) -> Res<i32> {
+        let stderr = match &self.stderr {
+            Term::Process => Output::Inherit,
+            Term::Writer(w) => Output::Shared(w.clone()),
+        };
+        let system = self.system.clone();
+        let result = match out {
+            Out::Capture(values) => {
+                let (mut reader, writer) = std::io::pipe().map_err(|e| Flow::Fail(e.to_string()))?;
+                let (code, bytes) = std::thread::scope(|scope| {
+                    let reading = scope.spawn(move || {
+                        let mut bytes = Vec::new();
+                        let _ = reader.read_to_end(&mut bytes);
+                        bytes
+                    });
+                    let code = system.run(spawn, stdin, Output::Pipe(writer), stderr);
+                    (code, reading.join().unwrap_or_default())
+                });
+                for line in String::from_utf8_lossy(&bytes).lines() {
+                    values.push(Value::Str(line.strip_suffix('\r').unwrap_or(line).to_string()));
+                }
+                code
+            }
+            Out::Stream(_) => {
+                // (Each line sent on as the program writes it)
+                let (reader, writer) = std::io::pipe().map_err(|e| Flow::Fail(e.to_string()))?;
+                std::thread::scope(|scope| {
+                    let running = scope.spawn(move || system.run(spawn, stdin, Output::Pipe(writer), stderr));
+                    let mut lines = std::io::BufRead::split(std::io::BufReader::new(reader), b'\n');
+                    while let Some(Ok(line)) = lines.next() {
+                        let line = String::from_utf8_lossy(&line);
+                        self.emit(out, Value::Str(line.strip_suffix('\r').unwrap_or(&line).to_string()));
+                    }
+                    running.join().unwrap_or_else(|_| Err(std::io::Error::other("the program's thread stopped")))
+                })
+            }
+            Out::Print => system.run(spawn, stdin, self.stdout.output(), stderr),
+            Out::Discard => system.run(spawn, stdin, Output::Null, stderr),
+            Out::File(file) => {
+                let file = file.try_clone().map_err(|e| Flow::Fail(e.to_string()))?;
+                system.run(spawn, stdin, Output::File(file), stderr)
+            }
+        };
+        result.map_err(|e| Flow::Fail(format!("{}: {e}", spawn.program)))
+    }
+
+    // Words and expressions
+
+    /// A command's arguments as values: a word that is only a variable or `(...)` keeps its value; other words are
+    /// text, and a bare pattern becomes the files it matches.
+    pub fn args(&mut self, words: &[Word]) -> Res<Vec<Value>> {
+        Ok(self.marked_args(words)?.0)
+    }
+
+    /// The arguments, and which were written bare (a leading `-` making them a flag).
+    pub fn marked_args(&mut self, words: &[Word]) -> Res<(Vec<Value>, Vec<bool>)> {
+        let mut values = Vec::new();
+        let mut bare = Vec::new();
+        for word in words {
+            if let [WordPart::Var(var)] = word.parts.as_slice() {
+                values.push(self.var_value(var)?);
+                bare.push(false);
+                continue;
+            }
+            if let [WordPart::Expr(expr)] = word.parts.as_slice() {
+                let value = self.eval(expr)?;
+                // (A splat's words are arguments of their own, its -names flags, as PowerShell's @name gives them)
+                if let Value::Map(map) = &value
+                    && map.1 == crate::value::MapKind::Splat
+                    && let Some(Value::List(words)) = map.get("Splat")
+                {
+                    for word in words {
+                        bare.push(matches!(word, Value::Str(s) if s.starts_with('-')));
+                        values.push(word.clone());
+                    }
+                    continue;
+                }
+                values.push(value);
+                bare.push(false);
+                continue;
+            }
+            let pattern = word.parts.iter().any(|p| matches!(p, WordPart::Text { text, bare: true } if crate::glob::is_pattern(text)));
+            let (text, files) = self.word_text_and_pattern(word)?;
+            if pattern {
+                let found = crate::glob::expand(&files, &self.cwd);
+                if !found.is_empty() {
+                    bare.extend(std::iter::repeat_n(false, found.len()));
+                    values.extend(found.into_iter().map(Value::Str));
+                    continue;
+                }
+            }
+            bare.push(matches!(word.parts.first(), Some(WordPart::Text { bare: true, .. })));
+            values.push(Value::Str(text));
+        }
+        Ok((values, bare))
+    }
+
+    fn tilde(&self, text: &str) -> String {
+        match (text.strip_prefix('~'), self.home()) {
+            (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+                format!("{}{}", crate::value::path_text(&home), rest)
+            }
+            _ => text.to_string(),
+        }
+    }
+
+    pub fn word_text(&mut self, word: &Word) -> Res<String> {
+        Ok(self.word_text_and_pattern(word)?.0)
+    }
+
+    /// A word's text, and the pattern it names files by: its bare text as written (where `*`, `?` and `[` match
+    /// names), every other part (quoted text, a variable's or a command's value, the home folder `~` stands for)
+    /// matching only itself, so data never becomes a wildcard.
+    fn word_text_and_pattern(&mut self, word: &Word) -> Res<(String, String)> {
+        let mut text = String::new();
+        let mut pattern = String::new();
+        for (i, part) in word.parts.iter().enumerate() {
+            let value = match part {
+                WordPart::Text { text: t, bare: true } => {
+                    let expanded = if i == 0 && t.starts_with('~') { self.tilde(t) } else { t.clone() };
+                    // (Only the home folder put in for `~` is data; the rest is the pattern as written)
+                    let written = t.len() - usize::from(expanded != *t);
+                    pattern.push_str(&crate::glob::escape(&expanded[..expanded.len() - written]));
+                    pattern.push_str(&expanded[expanded.len() - written..]);
+                    text.push_str(&expanded);
+                    continue;
+                }
+                WordPart::Text { text: t, bare: false } => t.clone(),
+                WordPart::Quoted(parts) => self.interpolate(parts)?,
+                WordPart::Var(var) => self.var_value(var)?.to_text(),
+                WordPart::Expr(expr) => self.eval(expr)?.to_text(),
+            };
+            pattern.push_str(&crate::glob::escape(&value));
+            text.push_str(&value);
+        }
+        Ok((text, pattern))
+    }
+
+    fn interpolate(&mut self, parts: &[StrPart]) -> Res<String> {
+        let mut text = String::new();
+        for part in parts {
+            match part {
+                StrPart::Text(t) => text.push_str(t),
+                StrPart::Var(var) => text.push_str(&self.var_value(var)?.to_text()),
+                StrPart::Sub(block) => {
+                    let mut out = Out::Capture(Vec::new());
+                    self.for_value(|shell| shell.run_block(block, &mut out))?;
+                    let Out::Capture(values) = out else { unreachable!("captured") };
+                    text.push_str(&collapse(values).to_text());
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    fn var_value(&mut self, var: &VarRef) -> Res<Value> {
+        // (A part of a variable is read where it is, not from a copy of all of it: a long list's item, a big map's key)
+        if let Some(first) = var.path.first() {
+            let key = match first {
+                Accessor::Field(_) => None,
+                Accessor::Index(expr) => Some(self.eval(expr)?),
+            };
+            // (Names the shell gives meanings of its own are read as get_var reads them)
+            let special = matches!(var.name.as_str(), "?" | "env" | "os" | "pid" | "arch" | "scriptpath" | "scriptdir" | "HOME") || var.name.parse::<usize>().is_ok();
+            if let Some(held) = self.scopes.iter().rev().find_map(|scope| scope.get(&var.name)).filter(|_| !special) {
+                let part = match (first, &key) {
+                    (Accessor::Field(name), _) => match held.field(name) {
+                        Some(v) => v,
+                        None => match held {
+                            Value::Null | Value::Map(_) => Value::Null,
+                            // (PowerShell gives $null for a member a value hasn't)
+                            _ if crate::value::powershell_text() => Value::Null,
+                            other => return Err(Flow::Error(format!("${}: a {} has no field '{name}'", var.name, other.type_name()))),
+                        },
+                    },
+                    (Accessor::Index(_), Some(at)) => held.index(at).unwrap_or(Value::Null),
+                    (Accessor::Index(_), None) => Value::Null,
+                };
+                return self.access(part, &var.path[1..], &var.name);
+            }
+            let value = self.get_var(&var.name);
+            let part = match (first, key) {
+                (Accessor::Index(_), Some(at)) => value.index(&at).unwrap_or(Value::Null),
+                _ => return self.access(value, &var.path, &var.name),
+            };
+            return self.access(part, &var.path[1..], &var.name);
+        }
+        Ok(self.get_var(&var.name))
+    }
+
+    fn access(&mut self, mut value: Value, path: &[Accessor], what: &str) -> Res<Value> {
+        for accessor in path {
+            value = match accessor {
+                Accessor::Field(name) => match value.field(name) {
+                    Some(v) => v,
+                    None => match &value {
+                        Value::Null => Value::Null,
+                        Value::Map(_) => Value::Null,
+                        _ if crate::value::powershell_text() => Value::Null,
+                        other => {
+                            return Err(Flow::Error(format!("${what}: a {} has no field '{name}'", other.type_name())));
+                        }
+                    },
+                },
+                Accessor::Index(expr) => {
+                    let at = self.eval(expr)?;
+                    value.index(&at).unwrap_or(Value::Null)
+                }
+            };
+        }
+        Ok(value)
+    }
+
+    pub fn eval(&mut self, expr: &Expr) -> Res<Value> {
+        Ok(match expr {
+            Expr::Lit(value) => value.clone(),
+            Expr::Str(parts) => Value::Str(self.interpolate(parts)?),
+            Expr::Var(var) => self.var_value(var)?,
+            Expr::Sub(block) => {
+                let mut out = Out::Capture(Vec::new());
+                self.for_value(|shell| shell.run_block(block, &mut out))?;
+                let Out::Capture(values) = out else { unreachable!("captured") };
+                collapse(values)
+            }
+            Expr::List(items) => {
+                let mut values = Vec::new();
+                for item in items {
+                    values.push(self.eval(item)?);
+                }
+                Value::List(values)
+            }
+            Expr::Map(entries) => {
+                let mut map = Map::table();
+                for (key, value) in entries {
+                    let value = self.eval(value)?;
+                    map.insert(key.clone(), value);
+                }
+                Value::Map(map)
+            }
+            Expr::Block(block) => Value::Block(block.clone()),
+            Expr::Access(inner, path) => {
+                let value = self.eval(inner)?;
+                self.access(value, path, "(...)")?
+            }
+            Expr::Not(inner) => Value::Bool(!self.eval(inner)?.truthy()),
+            Expr::Neg(inner) => {
+                let value = self.eval(inner)?;
+                match value.as_number() {
+                    Some(crate::value::Number::Int(n)) => n.checked_neg().map_or(Value::Float(-(n as f64)), Value::Int),
+                    Some(crate::value::Number::Float(f)) => Value::Float(-f),
+                    None => return Err(Flow::Error(format!("can't make '{}' negative", value.to_text()))),
+                }
+            }
+            Expr::Binary(left, op, right) => {
+                let left = self.eval(left)?;
+                let right = self.eval(right)?;
+                self.binary(left, *op, right)?
+            }
+        })
+    }
+
+    pub(crate) fn binary(&mut self, left: Value, op: BinOp, right: Value) -> Res<Value> {
+        use crate::value::Number;
+        // (The operators ignoring case are their symbols' on text in small letters)
+        let exact = match op {
+            BinOp::EqI => Some(BinOp::Eq),
+            BinOp::NeI => Some(BinOp::Ne),
+            BinOp::LtI => Some(BinOp::Lt),
+            BinOp::GtI => Some(BinOp::Gt),
+            BinOp::LeI => Some(BinOp::Le),
+            BinOp::GeI => Some(BinOp::Ge),
+            BinOp::InI => Some(BinOp::In),
+            BinOp::NotInI => Some(BinOp::NotIn),
+            _ => None,
+        };
+        if let Some(exact) = exact {
+            return self.binary(fold_case(left), exact, fold_case(right));
+        }
+        // (Dates and lengths of time: a date and a length make a date, two dates a length)
+        match (&left, &right, op) {
+            (Value::Date(d), Value::Span(secs), BinOp::Add | BinOp::Sub) | (Value::Span(secs), Value::Date(d), BinOp::Add) => {
+                let by = (secs * 1000.0).round();
+                let by = if op == BinOp::Sub { -by } else { by };
+                // (Past the years 1 to 9999 a date can't go, as .NET's DateTime can't)
+                let moved = (by.abs() < 1e18).then(|| d.checked_add_ms(by as i64)).flatten();
+                return match moved {
+                    Some(ms) => Ok(Value::Date(self.date_at(ms))),
+                    None => Err(Flow::Error(format!("{} moved by {} is outside the years 1 to 9999", left.to_text(), crate::clock::span_text(by / 1000.0)))),
+                };
+            }
+            (Value::Date(a), Value::Date(b), BinOp::Sub) => return Ok(Value::Span((a.ms - b.ms) as f64 / 1000.0)),
+            (Value::Span(a), Value::Span(b), BinOp::Add) => return Ok(Value::Span(a + b)),
+            (Value::Span(a), Value::Span(b), BinOp::Sub) => return Ok(Value::Span(a - b)),
+            (Value::Span(a), n, BinOp::Mul | BinOp::Div) if n.as_number().is_some() => {
+                let n = n.as_number().map(|n| n.as_f64()).unwrap_or(1.0);
+                return Ok(Value::Span(if op == BinOp::Mul { a * n } else { a / n }));
+            }
+            _ => {}
+        }
+        Ok(match op {
+            BinOp::Eq => Value::Bool(equals(&left, &right)),
+            BinOp::Ne => Value::Bool(!equals(&left, &right)),
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let Some(order) = compare(&left, &right) else {
+                    return Err(Flow::Error(format!(
+                        "can't compare a {} with a {}",
+                        left.type_name(),
+                        right.type_name()
+                    )));
+                };
+                Value::Bool(match op {
+                    BinOp::Lt => order.is_lt(),
+                    BinOp::Le => order.is_le(),
+                    BinOp::Gt => order.is_gt(),
+                    _ => order.is_ge(),
+                })
+            }
+            BinOp::Match | BinOp::NotMatch => {
+                let pattern = right.to_text();
+                let regex = crate::builtins::regex(&pattern).map_err(Flow::Error)?;
+                let text = left.to_text();
+                let found = regex.captures(&text).map_err(|e| Flow::Error(e.to_string()))?;
+                let matched = found.is_some();
+                if let Some(captures) = found {
+                    let mut map = Map::new();
+                    for (i, group) in captures.iter().enumerate() {
+                        if let Some(group) = group {
+                            map.insert(i.to_string(), Value::Str(group.as_str().to_string()));
+                        }
+                    }
+                    for name in regex.capture_names().flatten() {
+                        if let Some(group) = captures.name(name) {
+                            map.insert(name.to_string(), Value::Str(group.as_str().to_string()));
+                        }
+                    }
+                    self.set_var("matches", Value::Map(map));
+                }
+                Value::Bool(matched == (op == BinOp::Match))
+            }
+            BinOp::In | BinOp::NotIn => {
+                let found = match &right {
+                    Value::List(items) => items.iter().any(|item| equals(item, &left)),
+                    Value::Map(map) => map.get(&left.to_text()).is_some(),
+                    Value::Str(text) => text.contains(&left.to_text()),
+                    other => equals(other, &left),
+                };
+                Value::Bool(found == (op == BinOp::In))
+            }
+            BinOp::Range => {
+                let (Some(from), Some(to)) = (left.as_int(), right.as_int()) else {
+                    return Err(Flow::Error("a range needs whole numbers".into()));
+                };
+                if from.abs_diff(to) >= MOST_RANGE as u64 {
+                    return Err(Flow::Error(format!("a range can have at most {MOST_RANGE} numbers")));
+                }
+                Value::List(if from <= to {
+                    (from..=to).map(Value::Int).collect()
+                } else {
+                    (to..=from).rev().map(Value::Int).collect()
+                })
+            }
+            BinOp::Add => match (left, right) {
+                (Value::Str(a), b) => Value::Str(a + &b.to_text()),
+                (Value::List(mut a), Value::List(b)) => {
+                    a.extend(b);
+                    Value::List(a)
+                }
+                (Value::List(mut a), b) => {
+                    a.push(b);
+                    Value::List(a)
+                }
+                (Value::Map(mut a), Value::Map(b)) => {
+                    for (k, v) in b.0 {
+                        a.insert(k, v);
+                    }
+                    Value::Map(a)
+                }
+                (Value::Null, b) => b,
+                (a, b) => arithmetic(&a, &b, op)?,
+            },
+            BinOp::Mul => match (&left, &right) {
+                (Value::Str(a), b) => {
+                    let times = usize::try_from(b.as_int().unwrap_or(0).max(0)).unwrap_or(usize::MAX);
+                    match a.len().checked_mul(times).filter(|len| *len <= MOST_TEXT) {
+                        Some(_) => Value::Str(a.repeat(times)),
+                        None => return Err(Flow::Error(format!("text repeated {times} times would be longer than {MOST_TEXT} bytes"))),
+                    }
+                }
+                _ => arithmetic(&left, &right, op)?,
+            },
+            BinOp::EqI | BinOp::NeI | BinOp::LtI | BinOp::GtI | BinOp::LeI | BinOp::GeI | BinOp::InI | BinOp::NotInI => {
+                unreachable!("compared as their symbols")
+            }
+            BinOp::Sub | BinOp::Div | BinOp::Rem => {
+                let _ = Number::Int(0);
+                arithmetic(&left, &right, op)?
+            }
+        })
+    }
+
+    /// The moment `ms` after 1970 UTC, in this computer's local time.
+    pub fn date_at(&self, ms: i64) -> crate::clock::Date {
+        let system = self.system.clone();
+        crate::clock::Date::at(ms, move |secs| system.local_offset(secs))
+    }
+
+    /// The time now, in this computer's local time.
+    pub fn now(&self) -> crate::clock::Date {
+        self.date_at(self.system.now_ms())
+    }
+
+    /// The folder stack and folder, as `cd` changes them.
+    pub fn change_dir(&mut self, path: &Path) -> Res<()> {
+        let target = self.path(&crate::value::path_text(path));
+        if !target.is_dir() {
+            return fail(format!("{}: no such folder", path.display()));
+        }
+        let before = std::mem::replace(&mut self.cwd, target);
+        self.set_env("OLDPWD", crate::value::path_text(&before));
+        self.set_env("PWD", crate::value::path_text(&self.cwd));
+        Ok(())
+    }
+
+    pub fn function_names(&self) -> Vec<String> {
+        self.functions.keys().cloned().collect()
+    }
+
+    pub fn variable_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.scopes.iter().flat_map(|s| s.keys().cloned()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
+/// What a command's name named, as `resolve` found it.
+enum Target2 {
+    Builtin(String, builtins::BuiltinFn),
+    Function(Rc<FnDef>),
+    Script(PathBuf),
+    Program(String),
+    Missing(String),
+}
+
+enum Kind {
+    Builtin,
+    Other,
+}
+
+fn command_kind(name: &str, shell: &Shell) -> Kind {
+    if shell.functions.contains_key(name) || builtins::find(name).is_none() { Kind::Other } else { Kind::Builtin }
+}
+
+fn chain_negates(chain: &Chain, index: usize) -> bool {
+    let pipeline = if index == 0 { &chain.first } else { &chain.rest[index - 1].1 };
+    pipeline.negate
+}
+
+/// A command's redirections, read.
+struct Redirects {
+    stdout: Option<(PathBuf, bool)>,
+    stderr: ErrTo,
+    stderr_file: Option<(PathBuf, bool)>,
+    stdin: Option<PathBuf>,
+}
+
+impl Shell {
+    fn redirects(&mut self, command: &Command) -> Res<Redirects> {
+        let mut found = Redirects { stdout: None, stderr: self.errs, stderr_file: None, stdin: None };
+        for redirect in &command.redirects {
+            let target = match &redirect.target {
+                Some(word) => {
+                    let text = self.word_text(word)?;
+                    Some(if is_null(&text) { PathBuf::from("/dev/null") } else { self.path(&text) })
+                }
+                None => None,
+            };
+            let null = target.as_deref() == Some(Path::new("/dev/null"));
+            match redirect.what {
+                RedirectKind::Out { append } => found.stdout = target.map(|t| (t, append)),
+                RedirectKind::Err { append } => {
+                    if null {
+                        found.stderr = ErrTo::Null;
+                    } else {
+                        found.stderr = ErrTo::Term;
+                        found.stderr_file = target.map(|t| (t, append));
+                    }
+                }
+                RedirectKind::Both { append } => {
+                    if null {
+                        found.stderr = ErrTo::Null;
+                    } else {
+                        found.stderr = ErrTo::Out;
+                    }
+                    found.stdout = target.map(|t| (t, append));
+                }
+                RedirectKind::ErrToOut => found.stderr = ErrTo::Out,
+                RedirectKind::In => found.stdin = target,
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn is_null(text: &str) -> bool {
+    text == "/dev/null" || text.eq_ignore_ascii_case("nul") || text == "$null"
+}
+
+fn open_output(path: &Path, append: bool) -> Res<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    if append {
+        options.append(true);
+    } else {
+        options.write(true).truncate(true);
+    }
+    options.open(path).map_err(|e| Flow::Fail(format!("{}: {e}", path.display())))
+}
+
+fn output_file(path: &Path, append: bool) -> Res<Output> {
+    if path == Path::new("/dev/null") {
+        return Ok(Output::Null);
+    }
+    open_output(path, append).map(Output::File)
+}
+
+fn read_input_file(path: &Path) -> Res<Vec<Value>> {
+    let text = std::fs::read_to_string(path).map_err(|e| Flow::Fail(format!("{}: {e}", path.display())))?;
+    Ok(text.lines().map(|l| Value::Str(l.to_string())).collect())
+}
+
+/// A line shown, ended once: text that already ends its line (a file's, read whole) isn't given another.
+fn with_line_end(mut line: String) -> String {
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    line
+}
+
+/// Values as the text a program reads: a line each.
+pub fn values_text(values: &[Value]) -> String {
+    let mut lines = Vec::new();
+    for value in values {
+        value.display_lines(&mut lines);
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// A value as a program's arguments: a list as one each, null as none.
+fn program_args(value: Value, texts: &mut Vec<String>) {
+    match value {
+        Value::Null => {}
+        Value::List(items) => items.into_iter().for_each(|item| program_args(item, texts)),
+        other => texts.push(other.to_text()),
+    }
+}
+
+/// A value with its text in small letters (a list's and a map's keys and values too, a file as its path), for
+/// comparing ignoring case.
+pub fn fold_case(value: Value) -> Value {
+    match value {
+        Value::Str(s) => Value::Str(s.to_lowercase()),
+        Value::File(f) => Value::Str(crate::value::path_text(&f.path).to_lowercase()),
+        Value::List(items) => Value::List(items.into_iter().map(fold_case).collect()),
+        Value::Map(map) => Value::Map(Map(map.0.into_iter().map(|(k, v)| (k.to_lowercase(), fold_case(v))).collect(), map.1)),
+        other => other,
+    }
+}
+
+/// Sets a variable in a scope, its name copied only when it's new there.
+fn put(scope: &mut HashMap<String, Value>, name: &str, value: Value) {
+    match scope.get_mut(name) {
+        Some(slot) => *slot = value,
+        None => {
+            scope.insert(name.to_string(), value);
+        }
+    }
+}
+
+/// Output as one value: none as null, one as itself, several as a list.
+pub fn collapse(mut values: Vec<Value>) -> Value {
+    match values.len() {
+        0 => Value::Null,
+        1 => values.pop().expect("one"),
+        _ => Value::List(values),
+    }
+}
+
+fn arithmetic(left: &Value, right: &Value, op: BinOp) -> Res<Value> {
+    use crate::value::Number::Int;
+    let (Some(a), Some(b)) = (left.as_number(), right.as_number()) else {
+        return Err(Flow::Error(format!(
+            "can't {} a {} and a {}",
+            match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "subtract",
+                BinOp::Mul => "multiply",
+                BinOp::Div => "divide",
+                _ => "take the remainder of",
+            },
+            left.type_name(),
+            right.type_name()
+        )));
+    };
+    if matches!(op, BinOp::Div | BinOp::Rem) && b.as_f64() == 0.0 {
+        return Err(Flow::Error("can't divide by zero".into()));
+    }
+    Ok(match (a, b, op) {
+        (Int(x), Int(y), BinOp::Add) => x.checked_add(y).map(Value::Int).unwrap_or(Value::Float(x as f64 + y as f64)),
+        (Int(x), Int(y), BinOp::Sub) => x.checked_sub(y).map(Value::Int).unwrap_or(Value::Float(x as f64 - y as f64)),
+        (Int(x), Int(y), BinOp::Mul) => x.checked_mul(y).map(Value::Int).unwrap_or(Value::Float(x as f64 * y as f64)),
+        // (The smallest whole number divided by -1 has no whole answer: it's a float, not a panic)
+        (Int(x), Int(y), BinOp::Div) if x.checked_rem(y) == Some(0) && x.checked_div(y).is_some() => Value::Int(x / y),
+        (Int(x), Int(y), BinOp::Rem) if x.checked_rem(y).is_some() => Value::Int(x % y),
+        (Int(_), Int(-1), BinOp::Rem) => Value::Int(0),
+        (x, y, op) => {
+            let (x, y) = (x.as_f64(), y.as_f64());
+            Value::Float(match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                _ => x % y,
+            })
+        }
+    })
+}
+
+/// Sets the part of `root` that `path` names, applying `op`.
+fn set_path(root: &mut Value, path: &[Value], op: AssignOp, value: Value) -> Res<()> {
+    let Some((first, rest)) = path.split_first() else {
+        let new = match op {
+            AssignOp::Set => value,
+            AssignOp::Add => {
+                let current = std::mem::replace(root, Value::Null);
+                match (current, value) {
+                    (Value::Str(a), b) => Value::Str(a + &b.to_text()),
+                    (Value::List(mut a), Value::List(b)) => {
+                        a.extend(b);
+                        Value::List(a)
+                    }
+                    (Value::List(mut a), b) => {
+                        a.push(b);
+                        Value::List(a)
+                    }
+                    (Value::Null, b) => b,
+                    // (A failure leaves the value as it was)
+                    (a, b) => match arithmetic(&a, &b, BinOp::Add) {
+                        Ok(sum) => sum,
+                        Err(e) => {
+                            *root = a;
+                            return Err(e);
+                        }
+                    },
+                }
+            }
+            AssignOp::Sub => arithmetic(root, &value, BinOp::Sub)?,
+            AssignOp::Mul => arithmetic(root, &value, BinOp::Mul)?,
+            AssignOp::Div => arithmetic(root, &value, BinOp::Div)?,
+        };
+        *root = new;
+        return Ok(());
+    };
+    match root {
+        Value::Null => {
+            *root = Value::Map(Map::new());
+            set_path(root, path, op, value)
+        }
+        Value::Map(map) => {
+            let key = first.to_text();
+            // (The entry changed where it is: the exact key, else one differing only in case, else a new one)
+            let key = match map.0.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                true => key,
+                false => crate::value::powershell_name(map, &key).map(str::to_string).unwrap_or(key),
+            };
+            let at = map.0.iter().position(|(k, _)| *k == key).or_else(|| map.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(&key)));
+            match at {
+                Some(at) => set_path(&mut map.0[at].1, rest, op, value),
+                None => {
+                    let mut child = Value::Null;
+                    set_path(&mut child, rest, op, value)?;
+                    map.0.push((key, child));
+                    Ok(())
+                }
+            }
+        }
+        Value::List(items) => {
+            let Some(i) = first.as_int() else { return Err(Flow::Error("a list's index is a number".into())) };
+            let i = if i < 0 { items.len() as i64 + i } else { i };
+            let Some(item) = usize::try_from(i).ok().and_then(|i| items.get_mut(i)) else {
+                return Err(Flow::Error(format!("index {i} is outside the list")));
+            };
+            set_path(item, rest, op, value)
+        }
+        other => Err(Flow::Error(format!("can't set a part of a {}", other.type_name()))),
+    }
+}
+
+/// Whether two environment variable names are one, in any case or exactly.
+fn same_env_name(any_case: bool, a: &str, b: &str) -> bool {
+    if any_case { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// A path without `.` and with `..` taken back, as text would read it (links aren't followed).
+pub fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => parts.push(component),
+            },
+            other => parts.push(other),
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for part in parts {
+        normalized.push(part.as_os_str());
+    }
+    if normalized.as_os_str().is_empty() { PathBuf::from(".") } else { normalized }
+}
+
+/// The processor's architecture as .NET names it (X64, Arm64, X86, Arm), as `$arch` gives it.
+pub fn arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "X64",
+        "aarch64" => "Arm64",
+        "x86" => "X86",
+        "arm" => "Arm",
+        other => other,
+    }
+}
+
+/// The operating system's name, as `$os` gives it.
+pub fn os_name() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// PowerShell's message for a command it can't find.
+pub fn not_recognized(name: &str) -> String {
+    format!(
+        "The term '{name}' is not recognized as a name of a cmdlet, function, script file, or executable program.\nCheck the spelling of the name, or if a path was included, verify that the path is correct and try again."
+    )
+}
+
+/// What Proxy Terminal's Pester runner asks of the shell: a test file's scopes and frame, its functions kept and put
+/// back, and where it is.
+#[cfg(feature = "pester")]
+impl Shell {
+    /// Starts running a test file's blocks as its script runs (its frame, so `$PSScriptRoot` is its folder, and a
+    /// scope of its own); gives what to hand `leave_file`.
+    pub(crate) fn enter_file(&mut self, path: &Path, lines: Option<LineMap>) -> bool {
+        self.scopes.push(HashMap::new());
+        let scope = self.scopes.len() - 1;
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: Vec::new(), scope });
+        crate::value::set_powershell_text(is_powershell(path))
+    }
+
+    pub(crate) fn leave_file(&mut self, was: bool) {
+        crate::value::set_powershell_text(was);
+        self.frames.pop();
+        self.scopes.pop();
+    }
+
+    /// A scope of its own for a block or test, its variables gone with it.
+    pub(crate) fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub(crate) fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    /// The functions defined, to put back once a block or test that may define its own ends (Pester's are scoped).
+    pub(crate) fn kept_functions(&self) -> HashMap<String, Rc<FnDef>> {
+        self.functions.clone()
+    }
+
+    pub(crate) fn put_back_functions(&mut self, functions: HashMap<String, Rc<FnDef>>) {
+        self.functions = functions;
+    }
+
+    /// The script running and the line written in it of the statement running (its PowerShell line, translated).
+    pub(crate) fn place(&self) -> (Option<PathBuf>, usize) {
+        let frame = self.frames.iter().rev().find(|f| f.path.is_some());
+        let map = frame.and_then(|f| f.lines.clone());
+        (frame.and_then(|f| f.path.clone()), source_line(map.as_deref().map(Vec::as_slice), self.line))
+    }
+
+    /// Whether the shell writes in color.
+    pub(crate) fn colored(&self) -> bool {
+        self.color
+    }
+
+    /// Runs as a `try` runs, a missing command stopping it (a Pester test, and Should -Throw's block).
+    pub(crate) fn as_try<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.trying += 1;
+        let result = run(self);
+        self.trying -= 1;
+        result
+    }
+}
+
+/// A script file read, translated from PowerShell when it ends in `.ps1`.
+/// Whether a script is PowerShell's, run translated.
+pub fn is_powershell(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1") || e.eq_ignore_ascii_case("psm1"))
+}
+
+/// For each line of a translated script, the PowerShell line it came from.
+pub type LineMap = Rc<Vec<usize>>;
+
+/// The line written in a script for a line of what runs: its PowerShell line, for a translated script.
+fn source_line(map: Option<&[usize]>, line: usize) -> usize {
+    match map.and_then(|lines| lines.get(line.checked_sub(1)?)) {
+        Some(&written) if written > 0 => written,
+        _ => line,
+    }
+}
+
+/// A script read and parsed, and for a translated one the PowerShell line each of its lines came from.
+pub fn load_script(path: &Path) -> Result<(Block, Option<LineMap>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let is_ps1 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1") || e.eq_ignore_ascii_case("psm1"));
+    let (source, lines) = if is_ps1 {
+        let translated = crate::translate::powershell(&text).map_err(|refused| format!("can't run {} without PowerShell: {}", path.display(), refused))?;
+        (translated.text, Some(Rc::new(translated.lines)))
+    } else {
+        (text, None)
+    };
+    crate::parser::parse(&source).map(|block| (block, lines)).map_err(|e| {
+        if is_ps1 {
+            format!("{} translated to text Proxy Terminal can't read ({e}); this is a bug in the translator", path.display())
+        } else {
+            format!("{}: {e}", path.display())
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "shell_tests.rs"]
+mod tests;

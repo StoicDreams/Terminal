@@ -1,0 +1,94 @@
+<#
+.SYNOPSIS
+Prepares Proxy Terminal for a commit: updates its Rust dependencies, runs every test (the scripts' with Pester, then
+the Rust tests, then the end-to-end tests on this computer), and then increments the version.
+
+.DESCRIPTION
+Select this script in Task Proxy's Git Controller (Run Before Commit) to run it before every commit. If any step fails,
+the commit is cancelled, and what it printed is kept in .logs (which git ignores).
+
+.PARAMETER Version
+Which part of the version to increment.
+
+.PARAMETER SkipCargoUpdate
+Do not run cargo update, so Cargo.lock keeps the dependency versions it has.
+
+.PARAMETER SkipIncrementVersion
+Leave the version as it is.
+
+.PARAMETER SkipTests
+Do not run the tests.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('patch', 'minor', 'major')]
+    [string]$Version = 'patch',
+    [switch]$SkipCargoUpdate,
+    [switch]$SkipIncrementVersion,
+    [switch]$SkipTests
+)
+$ErrorActionPreference = 'Stop'
+
+# A Publish that fails leaves everything it printed in .logs, so the failure can be read after the terminal is gone.
+# Each Publish starts by clearing the logs before it, and one that passes leaves none.
+$publishLogs = Join-Path (Split-Path $PSScriptRoot -Parent) '.logs'
+if (Test-Path -LiteralPath $publishLogs) { Get-ChildItem -LiteralPath $publishLogs -Force | Remove-Item -Recurse -Force }
+$null = New-Item -ItemType Directory -Force -Path $publishLogs
+$publishLog = Join-Path $publishLogs ('publish-{0:yyyy-MM-dd-HHmmss}.log' -f (Get-Date))
+$null = Start-Transcript -LiteralPath $publishLog -UseMinimalHeader
+# (What programs print to their errors, such as cargo's progress, is shown plain: a real failure stops at the trap)
+$publishErrorStyle = $PSStyle.Formatting.Error
+$PSStyle.Formatting.Error = ''
+trap {
+    $PSStyle.Formatting.Error = $publishErrorStyle
+    $null = Stop-Transcript
+    Add-Content -LiteralPath $publishLog -Value ($_ | Out-String)
+    Write-Host "Publish failed. What it printed is in $publishLog" -ForegroundColor Red
+    break
+}
+
+function Invoke-Step([string]$Name, [string]$Script, [hashtable]$Arguments = @{}) {
+    Write-Host "== $Name" -ForegroundColor Cyan
+    $global:LASTEXITCODE = 0
+    & (Join-Path $PSScriptRoot $Script) @Arguments
+    if ($LASTEXITCODE) { throw "$Name failed with exit code $LASTEXITCODE." }
+}
+
+function Invoke-Check([string]$Name, [scriptblock]$Command) {
+    Write-Host "== $Name" -ForegroundColor Cyan
+    $global:LASTEXITCODE = 0
+    & ([scriptblock]::Create("$Command 2>&1")) | ForEach-Object { "$_" } | Out-Host
+    if ($LASTEXITCODE) { throw "$Name failed with exit code $LASTEXITCODE." }
+}
+
+# (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in a folder's name as a wildcard, 2026-12-10)
+$startedIn = (Get-Location).ProviderPath
+Set-Location -LiteralPath (Split-Path $PSScriptRoot -Parent)
+try {
+    # First, so the tests use the updated dependencies (and the security fixes they bring).
+    if (-not $SkipCargoUpdate) { Invoke-Check 'Update the Rust dependencies' { cargo update } }
+    if (-not $SkipTests) {
+        # The scripts' tests run here only, never in the deploy workflow, which tests the builds.
+        if (Test-Path 'tests/powershell') { Invoke-Step "Run the scripts' tests" 'TestScripts.ps1' }
+        Invoke-Check 'Run the Rust tests' { cargo test }
+        # Here only, never in the deploy workflow: these ask the real computer (its processes, ports and clock).
+        Invoke-Check 'Run the end-to-end tests' { cargo test --manifest-path e2e/Cargo.toml }
+    }
+    # Last, once everything has passed, so a Publish that fails leaves the version alone and running it again bumps it
+    # only once.
+    if (-not $SkipIncrementVersion) {
+        $versionArguments = @{}
+        if ($Version -eq 'major') { $versionArguments.major = $true }
+        if ($Version -eq 'minor') { $versionArguments.minor = $true }
+        Invoke-Step "Increment the $Version version" 'IncrementVersion.ps1' $versionArguments
+        # Cargo.lock names the crate's own version too, which only this updates, without touching dependencies.
+        Invoke-Check 'Update the version in Cargo.lock' { cargo update --workspace --offline }
+    }
+    $PSStyle.Formatting.Error = $publishErrorStyle
+    $null = Stop-Transcript
+    Remove-Item -LiteralPath $publishLog -Force -ErrorAction SilentlyContinue
+    Write-Host 'Ready to commit.' -ForegroundColor Green
+}
+finally {
+    Set-Location -LiteralPath $startedIn
+}

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Design",
+    "icon": "compass",
+    "url": "/4364df03-9231-4ca5-9b27-21ed541b8301",
+    "children": null
+  },
+  {
+    "name": "Development",
+    "icon": "code",
+    "url": "/39c10230-5328-4d1c-8e73-f5150f539b2c",
+    "children": null
+  },
+  {
+    "name": "Benchmarks",
+    "icon": "gauge",
+    "url": "/41746492-1119-4d05-9bb8-d2a84888c240",
+    "children": null
+  },
+  {
+    "name": "Publish",
+    "icon": "package",
+    "url": "/7c2e9a41-5b8d-4f60-a3e1-9d4b6f0c2a85",
+    "children": null
+  }
+]

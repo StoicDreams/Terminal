@@ -1,0 +1,38 @@
+[package]
+name = "proxsh"
+version = "0.1.1"
+description = "Proxy Terminal: a cross-platform shell with built-in commands, a language people already know, and a translator from PowerShell"
+authors = [
+    "Erik Gassler <erik@stoicdreams.com>",
+    "Stoic Dreams <support@stoicdreams.com>",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/StoicDreams/Terminal"
+readme = "README.md"
+keywords = ["shell", "terminal", "powershell", "scripting", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+edition = "2024"
+# Task Proxy pages, scripts and their tests, the benchmarks and the end-to-end tests, for working on Proxy Terminal, not
+# part of the crate
+exclude = [".taskproxy/", "PowerShell/", "tests/powershell/", ".github/", "benchmarks/", "e2e/"]
+
+[features]
+default = ["pester"]
+# Runs PowerShell's Pester tests (`*.Tests.ps1`, Invoke-Pester) itself; without it they're refused, so a program running
+# them uses PowerShell's own Pester
+pester = []
+
+[lib]
+name = "proxsh"
+path = "src/lib.rs"
+
+# The shell as a program of its own
+[[bin]]
+name = "proxsh"
+path = "src/main.rs"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

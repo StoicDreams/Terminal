@@ -1,0 +1,38 @@
+{
+  "requirements": [
+    {
+      "tool": "git",
+      "scripts": [
+        "PowerShell/StressTests.ps1"
+      ]
+    },
+    {
+      "tool": "rust",
+      "min": "1.85",
+      "scripts": [
+        "PowerShell/Benchmarks.ps1",
+        "PowerShell/Publish.ps1",
+        "PowerShell/StressTests.ps1"
+      ]
+    },
+    {
+      "tool": "node",
+      "scripts": [
+        "PowerShell/StressTests.ps1"
+      ]
+    },
+    {
+      "module": "Pester"
+    },
+    {
+      "tool": "pwsh",
+      "scripts": [
+        "PowerShell/Benchmarks.ps1",
+        "PowerShell/TestScripts.ps1",
+        "tests/powershell/Benchmarks.Tests.ps1",
+        "tests/powershell/IncrementVersion.Tests.ps1",
+        "tests/powershell/Publish.Tests.ps1"
+      ]
+    }
+  ]
+}

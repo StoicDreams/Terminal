@@ -1,0 +1,7 @@
+/target
+# What a failed Publish printed (PowerShell/Publish.ps1)
+/.logs/
+# The end-to-end tests' build (e2e, run by PowerShell/Publish.ps1)
+/e2e/target
+/e2e/Cargo.lock
+tmp

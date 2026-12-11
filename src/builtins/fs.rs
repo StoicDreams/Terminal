@@ -1,0 +1,871 @@
+//! Folders and files: cd, ls, cat, save, cp, mv, rm, mkdir, touch, exists, and paths.
+
+use super::{Args, Call, failed, path_of, subjects};
+use crate::paths::PathStyle;
+use crate::shell::{Out, Res, Shell, values_text};
+use crate::value::{FileInfo, FileKind, Value, path_text, utc_text};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+pub fn cd(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let target = match call.args.first() {
+        None => match shell.home() {
+            Some(home) => home,
+            None => return failed("cd", "no home folder is set"),
+        },
+        Some(Value::Str(s)) if s == "-" => match shell.env_var("OLDPWD") {
+            Some(old) => PathBuf::from(old),
+            None => return failed("cd", "no folder before this one"),
+        },
+        Some(value) => path_of(shell, value),
+    };
+    shell.change_dir(&target)
+}
+
+pub fn pwd(shell: &mut Shell, _call: Call, out: &mut Out) -> Res<()> {
+    let here = Value::Str(path_text(&shell.cwd));
+    shell.emit(out, here);
+    Ok(())
+}
+
+pub fn pushd(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let Some(value) = call.args.first() else { return failed("pushd", "needs a folder") };
+    let target = path_of(shell, value);
+    let before = shell.cwd.clone();
+    shell.change_dir(&target)?;
+    shell.dirs.push(before);
+    Ok(())
+}
+
+pub fn popd(shell: &mut Shell, _call: Call, _out: &mut Out) -> Res<()> {
+    let Some(before) = shell.dirs.pop() else { return failed("popd", "no folder was kept by pushd") };
+    shell.change_dir(&before)
+}
+
+/// Whether a file is hidden: named with a leading dot on Linux and macOS, marked hidden on Windows (where a leading
+/// dot means nothing, as PowerShell's Get-ChildItem shows .gitignore there).
+fn is_hidden(path: &Path, name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = name;
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & 0x2 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        name.starts_with('.')
+    }
+}
+
+pub fn ls(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse(
+        "ls",
+        call.args,
+        &call.bare,
+        &["a|all|force", "l|long", "R|recurse", "depth=", "dirs|directory", "files|file", "filter=", "name", "hidden"],
+    )?;
+    let only_hidden = args.has("hidden");
+    let depth = args.number("ls", "depth")?;
+    let recurse = args.has("recurse") || depth.is_some();
+    let most_depth = if recurse { depth.map(|d| d.max(0) as usize).unwrap_or(usize::MAX) } else { 0 };
+    let filter = args.text("filter");
+    let paths = if args.rest.is_empty() { vec![Value::Str(".".into())] } else { args.rest.clone() };
+    let mut found = Vec::new();
+    for value in paths.into_iter().flat_map(Value::into_items) {
+        let path = path_of(shell, &value);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            // (Get-ChildItem -Recurse reads a path that isn't there as a name to find in its folder and below, finding
+            // nothing without an error when none is: 2026-12-10, `-Path .\Docs -Recurse` with no Docs failed)
+            Err(_) if recurse && crate::value::powershell_text() && path.parent().is_some_and(Path::is_dir) => {
+                let (parent, leaf) = (path.parent().unwrap_or(&path).to_path_buf(), path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                let mut below = Vec::new();
+                list_dir(&parent, "", 0, most_depth, args.has("all") || only_hidden, &mut below);
+                found.extend(below.into_iter().filter(|f| Path::new(&f.name).file_name().is_some_and(|n| crate::glob::matches(&leaf, &n.to_string_lossy(), true))));
+                continue;
+            }
+            Err(_) => return failed("ls", format!("{}: no such file or folder", value.to_text())),
+        };
+        if meta.is_dir() {
+            list_dir(&path, "", 0, most_depth, args.has("all") || only_hidden, &mut found);
+        } else {
+            let file = FileInfo::read(&path, value.to_text()).map_err(|e| crate::shell::Flow::Fail(format!("ls: {e}")))?;
+            found.push(file);
+        }
+    }
+    for file in found {
+        let short = Path::new(&file.name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(pattern) = &filter
+            && !crate::glob::matches(pattern, &short, true)
+        {
+            continue;
+        }
+        if args.has("dirs") && file.kind != FileKind::Dir || args.has("files") && file.kind == FileKind::Dir {
+            continue;
+        }
+        if only_hidden && !is_hidden(&file.path, &short) {
+            continue;
+        }
+        let value = if args.has("long") {
+            let size = if file.kind == FileKind::Dir { "-".to_string() } else { file.size.to_string() };
+            let when = file.modified.map(utc_text).unwrap_or_default().replace('T', " ");
+            let when = when.get(..16).unwrap_or(&when).to_string();
+            let kind = match file.kind {
+                FileKind::Dir => 'd',
+                FileKind::Link => 'l',
+                FileKind::File => '-',
+            };
+            Value::Str(format!("{kind} {size:>12} {when}  {}", file.name))
+        } else if args.has("name") {
+            Value::Str(file.name.clone())
+        } else {
+            Value::File(Rc::new(file))
+        };
+        shell.emit(out, value);
+    }
+    Ok(())
+}
+
+/// A folder's files, named from the folder first listed, with folders below to `most_depth`.
+fn list_dir(dir: &Path, prefix: &str, depth: usize, most_depth: usize, hidden: bool, found: &mut Vec<FileInfo>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    let mut listed = Vec::new();
+    for name in names {
+        if !hidden && is_hidden(&dir.join(&name), &name) {
+            continue;
+        }
+        let path = dir.join(&name);
+        let shown = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let Ok(file) = FileInfo::read(&path, shown.clone()) else { continue };
+        let is_dir = file.kind == FileKind::Dir && !path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+        listed.push((file, path, shown, is_dir));
+    }
+    // (A translated PowerShell script lists as Get-ChildItem does: a folder's folders, then its files, then what
+    // each folder below holds)
+    if crate::value::powershell_text() {
+        listed.sort_by_key(|(file, ..)| file.kind != FileKind::Dir);
+        let below: Vec<(PathBuf, String)> = listed.iter().filter(|(.., is_dir)| *is_dir).map(|(_, path, shown, _)| (path.clone(), shown.clone())).collect();
+        found.extend(listed.into_iter().map(|(file, ..)| file));
+        if depth < most_depth {
+            for (path, shown) in below {
+                list_dir(&path, &shown, depth + 1, most_depth, hidden, found);
+            }
+        }
+        return;
+    }
+    for (file, path, shown, is_dir) in listed {
+        found.push(file);
+        if is_dir && depth < most_depth {
+            list_dir(&path, &shown, depth + 1, most_depth, hidden, found);
+        }
+    }
+}
+
+pub fn cat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("cat", call.args, &call.bare, &["lines", "raw", "head|totalcount=", "tail=", "bytes"])?;
+    if args.has("bytes") {
+        for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
+            let path = path_of(shell, &value);
+            let bytes = std::fs::read(&path).or_else(|e| failed("cat", format!("{}: {e}", value.to_text())))?;
+            shell.emit(out, Value::List(bytes.into_iter().map(|b| Value::Int(i64::from(b))).collect()));
+        }
+        return Ok(());
+    }
+    let mut text = String::new();
+    if args.rest.is_empty() {
+        match call.input {
+            Some(items) => text = values_text(&items),
+            None => return failed("cat", "needs a file"),
+        }
+    }
+    let by_lines = args.has("lines") || args.value("head").is_some() || args.value("tail").is_some();
+    for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
+        let path = path_of(shell, &value);
+        // (Read as lines, a file's last line ends with it, so it isn't run into the next file's first, as Get-Content
+        // gives each file's lines)
+        if by_lines && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        match std::fs::read(&path) {
+            // (Text in UTF-16 with its byte order mark is read as such, as Get-Content reads it)
+            Ok(bytes) => text.push_str(&super::portable::read_text_file(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return failed("cat", format!("{}: no such file", value.to_text()));
+            }
+            Err(e) => return failed("cat", format!("{}: {e}", value.to_text())),
+        }
+    }
+    let head = args.number("cat", "head")?;
+    let tail = args.number("cat", "tail")?;
+    if by_lines {
+        let mut lines: Vec<&str> = text.lines().collect();
+        if let Some(n) = head {
+            lines.truncate(n.max(0) as usize);
+        }
+        if let Some(n) = tail {
+            let n = n.max(0) as usize;
+            lines = lines.split_off(lines.len().saturating_sub(n));
+        }
+        if args.has("lines") {
+            for line in lines {
+                shell.emit(out, Value::Str(line.to_string()));
+            }
+            return Ok(());
+        }
+        text = lines.join("\n");
+        text.push('\n');
+    }
+    shell.emit(out, Value::Str(text));
+    Ok(())
+}
+
+pub fn save(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("save", call.args, &call.bare, &["a|append", "n|no-newline", "f|force", "bytes", "p|parents"])?;
+    let mut rest = args.take_rest().into_iter();
+    let Some(file) = rest.next() else { return failed("save", "needs a file") };
+    let values: Vec<Value> = if rest.len() > 0 { rest.collect() } else { call.input.unwrap_or_default() };
+    let bytes: Vec<u8> = if args.has("bytes") {
+        // (Each a byte, 0 to 255, as -AsByteStream takes them: one that isn't fails rather than being cut or left out)
+        let mut bytes = Vec::new();
+        for value in values.into_iter().flat_map(Value::into_items) {
+            match value.as_int().and_then(|n| u8::try_from(n).ok()) {
+                Some(b) => bytes.push(b),
+                None => return failed("save", format!("'{}' isn't a byte (0 to 255)", value.to_text())),
+            }
+        }
+        bytes
+    } else {
+        let mut text = values_text(&values);
+        if args.has("no-newline") && text.ends_with('\n') {
+            text.pop();
+        }
+        text.into_bytes()
+    };
+    let path = path_of(shell, &file);
+    if args.has("parents")
+        && let Some(dir) = path.parent()
+    {
+        std::fs::create_dir_all(dir).or_else(|e| failed("save", format!("{}: {e}", dir.display())))?;
+    }
+    let result = if args.has("append") { append(&path, &bytes) } else { write_whole(&path, &bytes) };
+    result.or_else(|e| failed("save", format!("{}: {e}", file.to_text())))
+}
+
+/// Adds bytes to the end of a file, making it when it isn't there.
+pub(super) fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(bytes)
+}
+
+/// Writes a file whole or not at all: to a new file beside it, then put in its place, so a failure part way (a full
+/// disk, a stopped program) leaves the file as it was. A link is written through to the file it names, the file
+/// keeps its permissions, and one that couldn't be written in place isn't replaced.
+pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    write_whole_with(path, &mut |file| file.write_all(bytes))
+}
+
+/// As `write_whole`, the new file's bytes written by `fill`.
+pub(super) fn write_whole_with(path: &Path, fill: &mut dyn FnMut(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    };
+    let existing = std::fs::metadata(&target).ok();
+    if let Some(meta) = &existing {
+        if meta.is_dir() {
+            return Err(std::io::Error::other("it is a folder"));
+        }
+        // (A file this user may not write stays as it is, as writing it in place would leave it)
+        let mut file = std::fs::OpenOptions::new().write(true).open(&target)?;
+        // (A device or pipe, as /dev/null, is written as it is)
+        if !meta.is_file() {
+            return fill(&mut file);
+        }
+    }
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    for _ in 0..100 {
+        let temp = dir.join(format!(".{name}.{:08x}.tmp", super::data::next_random() as u32));
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = fill(&mut file)
+            .and_then(|()| existing.as_ref().map_or(Ok(()), |meta| file.set_permissions(meta.permissions())))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&temp, &target)
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        return written;
+    }
+    Err(std::io::Error::other("couldn't make a file of its own beside it"))
+}
+
+/// The sources and the destination of cp and mv.
+fn from_to(shell: &Shell, name: &str, rest: Vec<Value>) -> Res<(Vec<(PathBuf, String)>, PathBuf)> {
+    let mut all: Vec<Value> = rest.into_iter().flat_map(Value::into_items).collect();
+    if all.len() < 2 {
+        return failed(name, "needs what to copy and where to");
+    }
+    if all.iter().any(names_nothing) {
+        return failed(name, "an empty path names nothing");
+    }
+    let to = path_of(shell, &all.pop().expect("two"));
+    let from = all.iter().map(|v| (path_of(shell, v), v.to_text())).collect();
+    Ok((from, to))
+}
+
+/// Whether a value given as a path is empty text, which names no file (rather than the folder it would be read
+/// from), as PowerShell refuses an empty path.
+fn names_nothing(value: &Value) -> bool {
+    !matches!(value, Value::File(_)) && value.to_text().is_empty()
+}
+
+/// A path with the links in the part of it that exists followed, so two ways of naming one place compare equal.
+fn real(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(found) = std::fs::canonicalize(at) {
+            return rest.into_iter().rev().fold(found, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Whether two paths are one file (the same path, a link to it, or a hard link).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// Copies a file, or a folder and all in it; a link to a folder below is copied as what it holds, and one leading
+/// back to a folder being copied fails rather than copying forever.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_below(from, to, &mut Vec::new())
+}
+
+fn copy_below(from: &Path, to: &Path, copying: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if from.is_dir() {
+        let here = std::fs::canonicalize(from)?;
+        if copying.contains(&here) {
+            return Err(std::io::Error::other(format!("{} leads back to a folder being copied", from.display())));
+        }
+        copying.push(here);
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_below(&entry.path(), &to.join(entry.file_name()), copying)?;
+        }
+        copying.pop();
+        Ok(())
+    } else {
+        std::fs::copy(from, to).map(|_| ())
+    }
+}
+
+/// Deletes a link itself (never what it names): on Windows a link to a folder, or a junction, is taken away as a
+/// folder is.
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if cfg!(windows) => std::fs::remove_dir(path).map_err(|_| e),
+        other => other,
+    }
+}
+
+pub fn cp(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("cp", call.args, &call.bare, &["r|R|recurse", "f|force", "n|no-clobber"])?;
+    let (from, to) = from_to(shell, "cp", args.take_rest())?;
+    if from.len() > 1 && !to.is_dir() {
+        return failed("cp", format!("{} isn't a folder to copy several into", to.display()));
+    }
+    for (path, written) in from {
+        if !path.exists() {
+            return failed("cp", format!("{written}: no such file or folder"));
+        }
+        if path.is_dir() && !args.has("recurse") {
+            return failed("cp", format!("{written} is a folder: copy it with -r"));
+        }
+        let target = if to.is_dir() { to.join(path.file_name().unwrap_or_default()) } else { to.clone() };
+        // (Named through a link or not: a folder copied into itself would copy forever, and a file copied onto itself
+        // would be emptied before it was read)
+        if path.is_dir() && (target.starts_with(&path) || real(&target).starts_with(real(&path))) {
+            return failed("cp", format!("can't copy {written} into itself"));
+        }
+        if same_file(&path, &target) {
+            return failed("cp", format!("can't copy {written} onto itself"));
+        }
+        if args.has("no-clobber") && target.symlink_metadata().is_ok() {
+            return failed("cp", format!("{} already exists", path_text(&target)));
+        }
+        copy_tree(&path, &target).or_else(|e| failed("cp", format!("{written}: {e}")))?;
+    }
+    Ok(())
+}
+
+pub fn mv(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("mv", call.args, &call.bare, &["f|force", "n|no-clobber"])?;
+    let (from, to) = from_to(shell, "mv", args.take_rest())?;
+    if from.len() > 1 && !to.is_dir() {
+        return failed("mv", format!("{} isn't a folder to move several into", to.display()));
+    }
+    for (path, written) in from {
+        if path.symlink_metadata().is_err() {
+            return failed("mv", format!("{written}: no such file or folder"));
+        }
+        let target = if to.is_dir() { to.join(path.file_name().unwrap_or_default()) } else { to.clone() };
+        // (-n: one already there is kept, as Move-Item without -Force and File.Move keep it)
+        if args.has("no-clobber") && target.symlink_metadata().is_ok() && !same_file(&path, &target) {
+            return failed("mv", format!("{} already exists", path_text(&target)));
+        }
+        if std::fs::rename(&path, &target).is_err() {
+            // (Another drive: copied, then removed)
+            copy_tree(&path, &target).or_else(|e| failed("mv", format!("{written}: {e}")))?;
+            let removed = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            removed.or_else(|e| failed("mv", format!("{written}: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn rm(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("rm", call.args, &call.bare, &["r|R|recurse", "f|force"])?;
+    // (Nothing piped to it deletes nothing, as Remove-Item given an empty pipeline does)
+    let piped = call.input.is_some();
+    let targets = subjects(call.input, args.take_rest());
+    if targets.is_empty() && !args.has("force") && !piped {
+        return failed("rm", "needs what to delete");
+    }
+    for value in targets {
+        // (Empty text names nothing to delete: read as a path it would be this folder)
+        if names_nothing(&value) {
+            return failed("rm", "an empty path names nothing to delete");
+        }
+        let path = path_of(shell, &value);
+        let Ok(meta) = path.symlink_metadata() else {
+            if args.has("force") {
+                continue;
+            }
+            return failed("rm", format!("{}: no such file or folder", value.to_text()));
+        };
+        let result = if meta.is_dir() {
+            if !args.has("recurse") {
+                let empty = std::fs::read_dir(&path).map(|mut d| d.next().is_none()).unwrap_or(false);
+                if !empty {
+                    return failed("rm", format!("{} is a folder with files in it: delete it with -r", value.to_text()));
+                }
+                std::fs::remove_dir(&path)
+            } else {
+                std::fs::remove_dir_all(&path)
+            }
+        } else if meta.file_type().is_symlink() {
+            remove_link(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        result.or_else(|e| failed("rm", format!("{}: {e}", value.to_text())))?;
+    }
+    Ok(())
+}
+
+pub fn mkdir(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("mkdir", call.args, &call.bare, &["p|parents|force", "passthru"])?;
+    if args.rest.is_empty() {
+        return failed("mkdir", "needs a folder");
+    }
+    for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
+        let path = path_of(shell, &value);
+        if path.is_dir() {
+            if args.has("parents") {
+                if args.has("passthru") {
+                    let dir = FileInfo::read(&path, value.to_text()).or_else(|e| failed("mkdir", format!("{}: {e}", value.to_text())))?;
+                    shell.emit(out, Value::File(Rc::new(dir)));
+                }
+                continue;
+            }
+            return failed("mkdir", format!("{} already exists", value.to_text()));
+        }
+        std::fs::create_dir_all(&path).or_else(|e| failed("mkdir", format!("{}: {e}", value.to_text())))?;
+        if args.has("passthru") {
+            let dir = FileInfo::read(&path, value.to_text()).or_else(|e| failed("mkdir", format!("{}: {e}", value.to_text())))?;
+            shell.emit(out, Value::File(Rc::new(dir)));
+        }
+    }
+    Ok(())
+}
+
+pub fn touch(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("touch", call.args, &call.bare, &["p|parents", "passthru"])?;
+    if args.rest.is_empty() {
+        return failed("touch", "needs a file");
+    }
+    for value in args.rest.iter().flat_map(|v| v.clone().into_items()) {
+        let path = path_of(shell, &value);
+        // (-p: the folders above it made first, as New-Item -Force makes them)
+        if args.has("parents")
+            && let Some(dir) = path.parent()
+        {
+            std::fs::create_dir_all(dir).or_else(|e| failed("touch", format!("{}: {e}", dir.display())))?;
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+        file.and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .or_else(|e| failed("touch", format!("{}: {e}", value.to_text())))?;
+        if args.has("passthru") {
+            let file = FileInfo::read(&path, value.to_text()).or_else(|e| failed("touch", format!("{}: {e}", value.to_text())))?;
+            shell.emit(out, Value::File(Rc::new(file)));
+        }
+    }
+    Ok(())
+}
+
+pub fn exists(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("exists", call.args, &call.bare, &["file|leaf", "dir|container"])?;
+    let paths = subjects(call.input, args.take_rest());
+    let found = !paths.is_empty()
+        && paths.iter().all(|value| {
+            let text = value.to_text();
+            if text.is_empty() {
+                return false;
+            }
+            let path = path_of(shell, value);
+            match (args.has("file"), args.has("dir")) {
+                (true, _) => path.is_file(),
+                (_, true) => path.is_dir(),
+                _ => path.exists(),
+            }
+        });
+    shell.emit(out, Value::Bool(found));
+    shell.status = if found { 0 } else { 1 };
+    Ok(())
+}
+
+pub fn test(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let (flag, value) = match call.args.as_slice() {
+        [Value::Str(flag), value] if flag.starts_with('-') => (flag.as_str(), value),
+        [value] => ("-e", value),
+        _ => return failed("test", "needs -e, -f or -d and a path"),
+    };
+    let path = path_of(shell, value);
+    let found = match flag {
+        "-e" => path.exists(),
+        "-f" => path.is_file(),
+        "-d" => path.is_dir(),
+        other => return failed("test", format!("no test {other}: -e, -f or -d")),
+    };
+    shell.status = if found { 0 } else { 1 };
+    Ok(())
+}
+
+pub fn stat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    for value in subjects(call.input, call.args) {
+        let path = path_of(shell, &value);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| value.to_text());
+        let file = FileInfo::read(&path, name).or_else(|_| failed("stat", format!("{}: no such file or folder", value.to_text())))?;
+        shell.emit(out, Value::File(Rc::new(file)));
+    }
+    Ok(())
+}
+
+pub fn join_path(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let parts: Vec<Value> = call.args.into_iter().flat_map(Value::into_items).collect();
+    let Some((first, rest)) = parts.split_first() else { return failed("join-path", "needs parts to join") };
+    // (Joined as the computer the shell runs on writes paths, not as the one proxsh was built for)
+    let style = shell.system.path_style();
+    let mut path = first.to_text();
+    for part in rest {
+        let text = part.to_text();
+        path = style.join(&path, text.trim_start_matches(['/', '\\']));
+    }
+    shell.emit(out, Value::Str(path));
+    Ok(())
+}
+
+pub fn basename(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let mut args = Args::parse("basename", call.args, &call.bare, &["stem|leafbase", "ext|extension"])?;
+    for value in subjects(call.input, args.take_rest()) {
+        let text = value.to_text();
+        // (`/` and `\` divide folders on every system here, as Split-Path reads them)
+        let (stem, ext) = PathStyle::stem_and_extension(&text);
+        let part = if args.has("stem") {
+            stem
+        } else if args.has("ext") {
+            ext
+        } else {
+            PathStyle::leaf(&text)
+        };
+        shell.emit(out, Value::Str(part.to_string()));
+    }
+    Ok(())
+}
+
+pub fn dirname(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let style = shell.system.path_style();
+    for value in subjects(call.input, call.args) {
+        let parent = style.parent(&value.to_text());
+        shell.emit(out, Value::Str(parent));
+    }
+    Ok(())
+}
+
+pub fn realpath(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    for value in subjects(call.input, call.args) {
+        let path = path_of(shell, &value);
+        if path.symlink_metadata().is_err() {
+            return failed("realpath", format!("{}: no such file or folder", value.to_text()));
+        }
+        shell.emit(out, Value::Str(path_text(&path)));
+    }
+    Ok(())
+}
+
+pub fn tempdir(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("tempdir", call.args, &call.bare, &["new"])?;
+    let from_env = ["TMPDIR", "TEMP", "TMP"].iter().find_map(|n| shell.env_var(n).filter(|v| !v.is_empty()).map(String::from));
+    let dir = from_env.unwrap_or_else(|| if shell.system.os() == "windows" { "C:\\Windows\\Temp".into() } else { "/tmp".into() });
+    if !args.has("new") {
+        shell.emit(out, Value::Str(dir));
+        return Ok(());
+    }
+    // (A new folder of its own in it, as [IO.Directory]::CreateTempSubdirectory)
+    let prefix = args.rest.first().map(Value::to_text).unwrap_or_default();
+    for _ in 0..100 {
+        let path = Path::new(&dir).join(format!("{prefix}{:08x}", super::data::next_random() as u32));
+        // (For this user alone, as CreateTempSubdirectory makes it, so what's kept there isn't open to others)
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&path) {
+            Ok(()) => {
+                shell.emit(out, Value::Str(path_text(&path)));
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return failed("tempdir", format!("{dir}: {e}")),
+        }
+    }
+    failed("tempdir", "couldn't make a folder of its own")
+}
+
+/// .NET's UnixFileMode names and their bits.
+const MODE_BITS: &[(&str, u32)] = &[
+    ("otherexecute", 0o1),
+    ("otherwrite", 0o2),
+    ("otherread", 0o4),
+    ("groupexecute", 0o10),
+    ("groupwrite", 0o20),
+    ("groupread", 0o40),
+    ("userexecute", 0o100),
+    ("userwrite", 0o200),
+    ("userread", 0o400),
+    ("stickybit", 0o1000),
+    ("setgroup", 0o2000),
+    ("setuser", 0o4000),
+    ("none", 0),
+];
+
+/// A file mode from .NET's UnixFileMode names ("UserRead, UserWrite, UserExecute") or its number.
+fn mode_bits(mode: &Value) -> Option<u32> {
+    if let Some(n) = mode.as_int() {
+        return u32::try_from(n).ok();
+    }
+    let mut bits = 0;
+    for name in mode.to_text().split(',').map(|n| n.trim().to_lowercase()) {
+        bits |= MODE_BITS.iter().find(|(n, _)| *n == name)?.1;
+    }
+    Some(bits)
+}
+
+/// `file-mode path mode`: sets a file's permissions on Linux and macOS, from .NET's UnixFileMode names ("UserRead,
+/// UserWrite, UserExecute") or their number, as [System.IO.File]::SetUnixFileMode does (which Windows hasn't).
+pub fn file_mode(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
+    let [path, mode] = call.args.as_slice() else { return failed("file-mode", "needs a path and a mode") };
+    let Some(bits) = mode_bits(mode) else { return failed("file-mode", format!("'{}' isn't a file mode: UserRead, UserWrite, UserExecute ...", mode.to_text())) };
+    let path = path_of(shell, path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).map_err(|e| crate::shell::Flow::Fail(format!("file-mode: {}: {e}", path_text(&path))))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (bits, path);
+        failed("file-mode", "Windows has no Unix file modes")
+    }
+}
+
+/// `link [--hard] target path`: makes a link at the path to the target (a symbolic one unless --hard), as New-Item
+/// -ItemType SymbolicLink (or HardLink) -Target.
+pub fn link(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("link", call.args, &call.bare, &["hard", "f|force"])?;
+    let [target, at] = args.rest.as_slice() else { return failed("link", "needs a target and where the link goes") };
+    let target_path = path_of(shell, target);
+    let at_path = path_of(shell, at);
+    if args.has("force") && at_path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        let _ = remove_link(&at_path);
+    }
+    let made = if args.has("hard") {
+        std::fs::hard_link(&target_path, &at_path)
+    } else {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_path, &at_path)
+        }
+        #[cfg(windows)]
+        {
+            if target_path.is_dir() { std::os::windows::fs::symlink_dir(&target_path, &at_path) } else { std::os::windows::fs::symlink_file(&target_path, &at_path) }
+        }
+    };
+    made.or_else(|e| failed("link", format!("{}: {e}", at.to_text())))?;
+    let file = FileInfo::read(&at_path, at.to_text()).map_err(|e| crate::shell::Flow::Fail(format!("link: {e}")))?;
+    shell.emit(out, Value::File(Rc::new(file)));
+    Ok(())
+}
+
+/// `full-path [--is-rooted] [--is-qualified] [--root] path`: a path made whole from the folder and tidied (`..` and
+/// `.` taken out), whether or not it exists, as [IO.Path]::GetFullPath; --is-rooted says whether it starts from a
+/// root or drive, as [IO.Path]::IsPathRooted, --is-qualified whether it names one place whatever the folder and
+/// drive, as [IO.Path]::IsPathFullyQualified, --root its root as written (`/`, `C:\`, or empty for a relative path), as
+/// [IO.Path]::GetPathRoot; --from a folder makes it whole from that folder in place of the shell's, as
+/// [IO.Path]::GetFullPath(path, basePath). Each follows the paths of the computer the shell runs on.
+pub fn full_path(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let args = Args::parse("full-path", call.args, &call.bare, &["is-rooted", "is-qualified", "root", "from="])?;
+    let from = args.text("from").map(|base| whole_text(shell, &base, None));
+    for value in super::subjects(call.input, args.rest.clone()) {
+        let text = value.to_text();
+        let style = shell.system.path_style();
+        if args.has("is-rooted") {
+            shell.emit(out, Value::Bool(style.is_rooted(&text)));
+            continue;
+        }
+        if args.has("is-qualified") {
+            shell.emit(out, Value::Bool(style.is_qualified(&text)));
+            continue;
+        }
+        if args.has("root") {
+            shell.emit(out, Value::Str(style.root(&text)));
+            continue;
+        }
+        let whole = whole_text(shell, &text, from.as_deref());
+        shell.emit(out, Value::Str(whole));
+    }
+    Ok(())
+}
+
+/// A path's text made whole from the shell's folder (with `~` as home) and tidied, as the computer the shell runs on
+/// writes paths: what [IO.Path]::GetFullPath gives there, without reaching any file. From another whole folder
+/// when one is given.
+fn whole_text(shell: &Shell, text: &str, from: Option<&str>) -> String {
+    let style = shell.system.path_style();
+    // (A PowerShell script's `\` divides folders on every system, as Shell::path reads it)
+    let text = if style != PathStyle::Windows && crate::value::powershell_text() { text.replace('\\', "/") } else { text.to_string() };
+    let text = match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => match shell.home() {
+            Some(home) => style.join(&path_text(&home), rest.trim_start_matches(['/', '\\'])),
+            None => text,
+        },
+        _ => text,
+    };
+    let from = from.map_or_else(|| path_text(&shell.cwd), String::from);
+    style.normalize(&style.push(&from, &text))
+}
+
+/// `relative-path from to`: the path from one folder to another path, as [IO.Path]::GetRelativePath.
+pub fn relative_path(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let [from, to] = call.args.as_slice() else { return failed("relative-path", "needs a folder and a path") };
+    let style = shell.system.path_style();
+    let whole = |value: &Value| match value {
+        Value::File(file) => style.normalize(&path_text(&file.path)),
+        other => whole_text(shell, &other.to_text(), None),
+    };
+    let (from, to) = (whole(from), whole(to));
+    let ((from_root, a), (to_root, b)) = (style.parts(&from), style.parts(&to));
+    // (Paths on other drives have no way between them but the whole path)
+    if !style.same_name(&from_root, &to_root) {
+        shell.emit(out, Value::Str(to));
+        return Ok(());
+    }
+    let common = a.iter().zip(&b).take_while(|(x, y)| style.same_name(x, y)).count();
+    let mut rel: Vec<&str> = vec![".."; a.len() - common];
+    rel.extend(b[common..].iter().map(String::as_str));
+    let text = rel.join(&style.separator().to_string());
+    shell.emit(out, Value::Str(if text.is_empty() { ".".into() } else { text }));
+    Ok(())
+}
+
+/// `special-folder name`: a folder by .NET's SpecialFolder name (Desktop, MyDocuments, ApplicationData,
+/// LocalApplicationData, UserProfile, ProgramFiles, CommonApplicationData, Temp ...), as
+/// [Environment]::GetFolderPath; empty when this computer has none.
+pub fn special_folder(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    let Some(name) = call.args.first().map(|v| v.to_text().to_lowercase()) else { return failed("special-folder", "needs a folder's name") };
+    let home = shell.home().map(|h| path_text(&h)).unwrap_or_default();
+    let env = |n: &str| shell.env_var(n).unwrap_or_default().to_string();
+    let style = shell.system.path_style();
+    let join = |base: &str, rest: &str| style.join(base, rest);
+    let windows = shell.system.os() == "windows";
+    let macos = shell.system.os() == "macos";
+    let folder = match name.as_str() {
+        "userprofile" => home.clone(),
+        "desktop" | "desktopdirectory" => join(&home, "Desktop"),
+        "mydocuments" | "personal" => join(&home, "Documents"),
+        "mymusic" => join(&home, "Music"),
+        "mypictures" => join(&home, "Pictures"),
+        "myvideos" => join(&home, if macos { "Movies" } else { "Videos" }),
+        "applicationdata" if windows => env("APPDATA"),
+        "applicationdata" if macos => join(&home, "Library/Application Support"),
+        "applicationdata" => {
+            let config = env("XDG_CONFIG_HOME");
+            if config.is_empty() { join(&home, ".config") } else { config }
+        }
+        "localapplicationdata" if windows => env("LOCALAPPDATA"),
+        "localapplicationdata" if macos => join(&home, "Library/Application Support"),
+        "localapplicationdata" => {
+            let data = env("XDG_DATA_HOME");
+            if data.is_empty() { join(&home, ".local/share") } else { data }
+        }
+        "commonapplicationdata" if windows => env("ProgramData"),
+        "commonapplicationdata" => "/usr/share".into(),
+        "programfiles" if windows => env("ProgramFiles"),
+        "programfilesx86" if windows => env("ProgramFiles(x86)"),
+        "system" if windows => join(&env("SystemRoot"), "System32"),
+        "windows" if windows => env("SystemRoot"),
+        "startup" if windows => join(&env("APPDATA"), "Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+        "programs" if windows => join(&env("APPDATA"), "Microsoft\\Windows\\Start Menu\\Programs"),
+        "fonts" if windows => join(&env("SystemRoot"), "Fonts"),
+        "fonts" if macos => join(&home, "Library/Fonts"),
+        "fonts" => join(&home, ".fonts"),
+        "internetcache" | "templates" | "recent" | "favorites" | "cookies" | "history" if windows => join(&env("LOCALAPPDATA"), "Microsoft\\Windows"),
+        _ => String::new(),
+    };
+    shell.emit(out, Value::Str(folder));
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "fs_tests.rs"]
+mod tests;

@@ -1,0 +1,15 @@
+[package]
+name = "proxsh-e2e"
+version = "0.1.0"
+description = "Proxy Terminal's end-to-end tests: what it asks of the real computer"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+publish = false
+
+# Run only on a developer's computer, by PowerShell/Publish.ps1 (`cargo test --manifest-path e2e/Cargo.toml`), never by
+# CI: these read the real clock and time zone, the process list, the ports listened on and the network addresses,
+# bind a real port, and start and end real processes (this test program itself). The crate's own tests play the
+# computer instead. They fail, never skip, when something is missing.
+
+[dev-dependencies]
+proxsh = { path = "..", default-features = false }
