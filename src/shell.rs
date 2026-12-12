@@ -326,6 +326,11 @@ impl Shell {
         if !crate::value::powershell_text() || self.system.os() == "windows" {
             return None;
         }
+        // (A drive the computer running proxsh has holds its real folders, as its temp folder: 2026-12-11, the tests
+        // playing Linux on Windows were refused their own C: folders)
+        if host_drive(text) {
+            return None;
+        }
         let (drive, _) = text.split_once(':')?;
         let named = drive.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && drive.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         let own = ["alias", "env", "function", "temp", "variable"].iter().any(|d| d.eq_ignore_ascii_case(drive));
@@ -2749,6 +2754,17 @@ pub fn arch_name() -> &'static str {
 }
 
 /// The operating system's name, as `$os` gives it.
+/// Whether a path starts with a drive of the computer running proxsh (`C:`), which only Windows has: its own real
+/// path, whatever computer is played.
+pub fn host_drive(text: &str) -> bool {
+    let mut chars = text.chars();
+    cfg!(windows)
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && matches!(chars.next(), None | Some('\\' | '/'))
+        && Path::new(&format!("{}\\", &text[..2])).exists()
+}
+
 pub fn os_name() -> &'static str {
     if cfg!(windows) {
         "windows"

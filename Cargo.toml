@@ -1,6 +1,6 @@
 [package]
 name = "proxsh"
-version = "0.1.4"
+version = "0.1.5"
 description = "Proxy Terminal: a cross-platform shell with built-in commands, a language people already know, and a translator from PowerShell"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",

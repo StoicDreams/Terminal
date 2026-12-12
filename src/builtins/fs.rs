@@ -716,9 +716,10 @@ pub fn join_path(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     Ok(())
 }
 
-/// A path as PowerShell's path cmdlets write it: `\` as `/` on Linux and macOS.
+/// A path as PowerShell's path cmdlets write it: `\` as `/` on Linux and macOS, except a real path of the computer
+/// running proxsh, which keeps that computer's separators (a played Linux on Windows).
 fn cmdlet_separators(shell: &Shell, path: String) -> String {
-    if shell.system.os() == "windows" { path } else { path.replace('\\', "/") }
+    if shell.system.os() == "windows" || crate::shell::host_drive(&path) { path } else { path.replace('\\', "/") }
 }
 
 pub fn basename(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {

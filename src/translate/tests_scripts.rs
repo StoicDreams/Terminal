@@ -95,21 +95,22 @@ fn paths_piped_to_path_cmdlets_are_their_paths() {
 /// On Linux and macOS a Windows path's drive (`C:`) is one the computer doesn't have: the path cmdlets fail with
 /// pwsh's "Cannot find drive" (2026-12-11: a script's `New-Item C:\Backup` made a folder named `C:` where it ran),
 /// Test-Path says False, and Join-Path and Split-Path write `\` as `/`. A missing path is named as pwsh names it, and
-/// a failed command's error is its message alone, caught or taken with 2>&1.
+/// a failed command's error is its message alone, caught or taken with 2>&1. (The drive is Q:, which a Windows computer
+/// running the tests doesn't have, and the real folder in a message is read with `/`, as pwsh on Linux wrote it)
 #[test]
 fn windows_drives_and_missing_paths_fail_as_pwsh_says() {
     ran_as_pwsh(
         concat!(
-            "Test-Path 'C:\\x'\nTest-Path 'C:\\x' -PathType Leaf\nJoin-Path 'a\\b' 'c\\d'\nSplit-Path 'a\\b\\c'\nJoin-Path 'a' 'C:\\x'\n",
+            "Test-Path 'Q:\\x'\nTest-Path 'Q:\\x' -PathType Leaf\nJoin-Path 'a\\b' 'c\\d'\nSplit-Path 'a\\b\\c'\nJoin-Path 'a' 'Q:\\x'\n",
             "$here = (Get-Location).Path\n",
-            "foreach ($c in @({ Join-Path 'C:\\x' 'y' -ErrorAction Stop }, { Set-Location 'C:\\x' -ErrorAction Stop }, { Get-Content 'C:\\x' -ErrorAction Stop }, { New-Item -ItemType Directory 'C:\\x' -ErrorAction Stop }, { Get-Content nope.txt -ErrorAction Stop }, { Set-Location nope -ErrorAction Stop }, { Remove-Item nope.txt -ErrorAction Stop }, { Get-ChildItem nope -ErrorAction Stop })) {\n",
-            "    try { & $c } catch { $_.Exception.Message.Replace($here, 'HERE') }\n}\n",
-            "Get-Content nope.txt 2>&1 | ForEach-Object { \"$_\".Replace($here, 'HERE') }\nTest-Path 'C:'\n(Get-ChildItem -Name).Count",
+            "foreach ($c in @({ Join-Path 'Q:\\x' 'y' -ErrorAction Stop }, { Set-Location 'Q:\\x' -ErrorAction Stop }, { Get-Content 'Q:\\x' -ErrorAction Stop }, { New-Item -ItemType Directory 'Q:\\x' -ErrorAction Stop }, { Get-Content nope.txt -ErrorAction Stop }, { Set-Location nope -ErrorAction Stop }, { Remove-Item nope.txt -ErrorAction Stop }, { Get-ChildItem nope -ErrorAction Stop })) {\n",
+            "    try { & $c } catch { $_.Exception.Message.Replace($here, 'HERE').Replace('\\', '/') }\n}\n",
+            "Get-Content nope.txt 2>&1 | ForEach-Object { \"$_\".Replace($here, 'HERE').Replace('\\', '/') }\nTest-Path 'Q:'\n(Get-ChildItem -Name).Count",
         ),
         concat!(
-            "False\nFalse\na/b/c/d\na/b\na/C:/x\n",
-            "Cannot find drive. A drive with the name 'C' does not exist.\nCannot find drive. A drive with the name 'C' does not exist.\n",
-            "Cannot find drive. A drive with the name 'C' does not exist.\nCannot find drive. A drive with the name 'C' does not exist.\n",
+            "False\nFalse\na/b/c/d\na/b\na/Q:/x\n",
+            "Cannot find drive. A drive with the name 'Q' does not exist.\nCannot find drive. A drive with the name 'Q' does not exist.\n",
+            "Cannot find drive. A drive with the name 'Q' does not exist.\nCannot find drive. A drive with the name 'Q' does not exist.\n",
             "Cannot find path 'HERE/nope.txt' because it does not exist.\nCannot find path 'HERE/nope' because it does not exist.\n",
             "Cannot find path 'HERE/nope.txt' because it does not exist.\nCannot find path 'HERE/nope' because it does not exist.\n",
             "Cannot find path 'HERE/nope.txt' because it does not exist.\nFalse\n1\n",
@@ -298,10 +299,10 @@ fn a_stopping_failure_is_never_redirected() {
     ran_as_pwsh(
         concat!(
             "function Work { 'start'; Set-Location 'nope-folder' -ErrorAction Stop; 'never' }\n",
-            "try { & { Work } *>&1 | ForEach-Object { \"got: $_\" } } catch { \"caught: $($_.Exception.Message.Replace((Get-Location).Path, 'HERE'))\" }\n",
+            "try { & { Work } *>&1 | ForEach-Object { \"got: $_\" } } catch { \"caught: $($_.Exception.Message.Replace((Get-Location).Path, 'HERE').Replace('\\', '/'))\" }\n",
             "try { Get-Content nope.txt -ErrorAction Stop 2>$null; 'never' } catch { 'caught 2' }\n",
             "Get-Content nope.txt 2>$null; 'quiet goes on'\n",
-            "$r = Get-Content nope.txt 2>&1; \"record: $($r.ToString().Replace((Get-Location).Path, 'HERE'))\"",
+            "$r = Get-Content nope.txt 2>&1; \"record: $($r.ToString().Replace((Get-Location).Path, 'HERE').Replace('\\', '/'))\"",
         ),
         "got: start\ncaught: Cannot find path 'HERE/nope-folder' because it does not exist.\ncaught 2\nquiet goes on\nrecord: Cannot find path 'HERE/nope.txt' because it does not exist.\n",
     );
