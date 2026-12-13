@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Prepares Proxy Terminal for a commit: updates its Rust dependencies, runs every test (the scripts' with Pester, then
-the Rust tests, then the end-to-end tests on this computer), and then increments the version.
+the Rust tests, then the end-to-end tests on this computer), increments the version, and then writes Cargo.lock for
+crates.io's crates, whatever local checkouts this computer builds with.
 
 .DESCRIPTION
 Select this script in Task Proxy's Git Controller (Run Before Commit) to run it before every commit. If any step fails,
@@ -135,9 +136,14 @@ try {
         if ($Version -eq 'major') { $versionArguments.major = $true }
         if ($Version -eq 'minor') { $versionArguments.minor = $true }
         Invoke-Step "Increment the $Version version" 'IncrementVersion.ps1' $versionArguments
-        # Cargo.lock names the crate's own version too, which only this updates, without touching dependencies.
-        Invoke-Check 'Update the version in Cargo.lock' { cargo update --workspace --offline }
     }
+    # Cargo.lock as everyone else builds it, with the crate's own version: cargo run in this folder reads the git-ignored
+    # .cargo/config.toml, whose local Fabric checkouts are locked without their crates.io source, so CI's --locked build
+    # refused the lock (2026-12-13). Cargo looks for that file from the folder it runs in, so this runs elsewhere. Always,
+    # and last, as every cargo command above writes the checkouts back.
+    $manifest = Join-Path (Get-Location).ProviderPath 'Cargo.toml'
+    Set-Location -LiteralPath ([System.IO.Path]::GetTempPath())
+    Invoke-Check 'Write Cargo.lock for crates.io' { cargo update --workspace --manifest-path $manifest }
     $PSStyle.Formatting.Error = $publishErrorStyle
     $null = Stop-Transcript
     Remove-Item -LiteralPath $publishLog -Force -ErrorAction SilentlyContinue

@@ -28,13 +28,15 @@ if ($env:PUBLISH_MEET -eq '{name}') {
         foreach ($step in 'IncrementVersion', 'TestScripts') { Write-File $dir "PowerShell/$step.ps1" (Get-Stub $step) }
         if ($ScriptTests) { Write-File $dir 'tests/powershell/Example.Tests.ps1' '' }
         $bin = Join-Path $dir 'bin'
-        Write-File $bin 'cargo' "#!/bin/sh`necho `"cargo `$*`" >> `"`$PUBLISH_LOG`"`n[ `"`$PUBLISH_FAIL`" = `"cargo `$1`" ] && exit 4`nexit 0`n"
-        Write-File $bin 'cargo.cmd' "@echo cargo %* >> `"%PUBLISH_LOG%`"`r`n@if `"%PUBLISH_FAIL%`"==`"cargo %1`" exit /b 4`r`n"
+        Write-File $bin 'cargo' "#!/bin/sh`necho `"cargo `$*`" >> `"`$PUBLISH_LOG`"`ncase `"`$*`" in 'update --workspace'*) pwd >> `"`$PUBLISH_RELOCKED`";; esac`n[ `"`$PUBLISH_FAIL`" = `"cargo `$1`" ] && exit 4`nexit 0`n"
+        Write-File $bin 'cargo.cmd' "@echo cargo %* >> `"%PUBLISH_LOG%`"`r`n@if `"%1 %2`"==`"update --workspace`" cd >> `"%PUBLISH_RELOCKED%`"`r`n@if `"%PUBLISH_FAIL%`"==`"cargo %1`" exit /b 4`r`n"
         if (-not $IsWindows) { [System.IO.File]::SetUnixFileMode((Join-Path $bin 'cargo'), [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute') }
         $log = Join-Path $dir 'publish.log'
         $path = "$bin$([System.IO.Path]::PathSeparator)$env:PATH"
-        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'Publish.ps1') $Arguments (Join-Env @{ PUBLISH_LOG = $log; PATH = $path }, $Environment)
-        [pscustomobject]@{ Code = $result.Code; Output = $result.Output; Dir = $dir; Lines = (Read-Lines $log) }
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'Publish.ps1') $Arguments (Join-Env @{ PUBLISH_LOG = $log; PUBLISH_RELOCKED = (Join-Path $dir 'relocked.log'); PATH = $path }, $Environment)
+        # (The project's folder differs each run)
+        $lines = @(Read-Lines $log | ForEach-Object { $_.Replace((Join-Path $dir 'Cargo.toml'), 'PROJECT/Cargo.toml') })
+        [pscustomobject]@{ Code = $result.Code; Output = $result.Output; Dir = $dir; Lines = $lines; RelockedIn = (Read-Lines (Join-Path $dir 'relocked.log')) }
     }
 }
 
@@ -44,14 +46,24 @@ Describe 'Publish.ps1' {
     It 'updates the dependencies, runs the scripts'' tests, the Rust tests and the end-to-end tests at once, then increments the version' {
         $result = Invoke-Publish -ScriptTests -Environment @{ PUBLISH_MEET = 'TestScripts' }
         $result.Code | Should -Be 0 -Because $result.Output
-        Get-Order $result.Lines 1 3 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml', 'TestScripts major=False minor=False', 'IncrementVersion major=False minor=False', 'cargo update --workspace --offline')
+        Get-Order $result.Lines 1 3 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml', 'TestScripts major=False minor=False', 'IncrementVersion major=False minor=False', 'cargo update --workspace --manifest-path PROJECT/Cargo.toml')
         $result.Output | Should -MatchExactly (Text 'Ready to commit.')
         @(Get-ChildItem -LiteralPath (Join-Path $result.Dir '.logs')).Count | Should -Be 0
     }
 
     It '-Version minor and major reach IncrementVersion, and the skips leave their steps out' {
-        (Invoke-Publish '-Version', 'minor', '-SkipCargoUpdate', '-SkipTests').Lines | Should -Be @('IncrementVersion major=False minor=True', 'cargo update --workspace --offline')
-        Get-Order (Invoke-Publish '-Version', 'major', '-SkipIncrementVersion').Lines 1 2 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml')
+        (Invoke-Publish '-Version', 'minor', '-SkipCargoUpdate', '-SkipTests').Lines | Should -Be @('IncrementVersion major=False minor=True', 'cargo update --workspace --manifest-path PROJECT/Cargo.toml')
+        Get-Order (Invoke-Publish '-Version', 'major', '-SkipIncrementVersion').Lines 1 2 | Should -Be @('cargo update', 'cargo test', 'cargo test --manifest-path e2e/Cargo.toml', 'cargo update --workspace --manifest-path PROJECT/Cargo.toml')
+    }
+
+    # (Cargo reads .cargo/config.toml from the folder it runs in and those above it: 2026-12-13, the lock committed named
+    # a local checkout without its source, and CI's --locked build refused it)
+    It 'writes Cargo.lock last, from outside the project, so local checkouts in .cargo/config.toml never reach it' {
+        $result = Invoke-Publish '-SkipCargoUpdate', '-SkipTests', '-SkipIncrementVersion'
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Lines | Should -Be @('cargo update --workspace --manifest-path PROJECT/Cargo.toml')
+        @($result.RelockedIn).Count | Should -Be 1
+        "$($result.RelockedIn)/".StartsWith($result.Dir) | Should -BeFalse -Because "it ran in $($result.RelockedIn)"
     }
 
     It 'failing tests stop it before the version, each named, leaving what it printed in .logs' {
