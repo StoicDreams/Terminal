@@ -635,7 +635,7 @@ fn other_parts_of_the_language() {
         ("(if ($a) { 1 })", "(if $a {\n    1\n})\n"),
         ("$y = [void]$x", "let y = ($x | ignore)\n"),
         ("'a' -replace ,'a'", "(\"a\" | replace -r -i \"a\" \"\")\n"),
-        ("$f.Parent.Exists", "(stat $f.dir).Exists\n"),
+        ("$f.Parent.Exists", "$f.Parent.Exists\n"),
         ("$PSNativeCommandUseErrorActionPreference = 'x'", "set +e\n"),
         ("(if ($x) { 1 }).Path", "(if $x {\n    1\n}).Path\n"),
         ("$a.b.Path", "$a.b.Path\n"),

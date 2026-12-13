@@ -169,10 +169,20 @@ impl FileInfo {
             "modified" | "lastwritetime" => Value::Str(self.modified.map(utc_text).unwrap_or_default()),
             "is_dir" | "psiscontainer" => Value::Bool(self.kind == FileKind::Dir),
             "is_file" => Value::Bool(self.kind == FileKind::File),
+            // (A folder's folder, and a file's, as .NET's DirectoryInfo.Parent and FileInfo.Directory; none at the root)
+            "parent" if self.kind == FileKind::Dir => self.folder(),
+            "directory" if self.kind != FileKind::Dir => self.folder(),
             // (Its mode bits on Linux and macOS, as .NET's UnixFileMode)
             "unixfilemode" => Value::Int(unix_mode(path)),
             _ => return None,
         })
+    }
+
+    /// The folder it's in, or null for a root.
+    fn folder(&self) -> Value {
+        let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) else { return Value::Null };
+        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path_text(folder));
+        FileInfo::read(folder, name).map(|info| Value::File(Rc::new(info))).unwrap_or_default()
     }
 }
 

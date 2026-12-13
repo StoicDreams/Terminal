@@ -3602,30 +3602,12 @@ impl Emitter {
         {
             return Ex::atom(if self.trapping { "$trap_error" } else { "$error" });
         }
-        // A folder's parent: .Parent.FullName and .Parent.Name (and a file's folder's, .Directory's)
-        if let Expr::Member(inner, middle) = target
-            && (middle.eq_ignore_ascii_case("Parent") || middle.eq_ignore_ascii_case("Directory"))
-        {
-            let base = self.expr(inner);
-            let base = accessible(base);
-            return match lower.as_str() {
-                "fullname" => Ex::atom(format!("{base}.dir")),
-                "name" => Ex::atom(format!("(basename {base}.dir)")),
-                "parent" => Ex::atom(format!("(stat (stat {base}.dir).dir)")),
-                _ => Ex::atom(format!("(stat {base}.dir).{}", member_name(name))),
-            };
-        }
         // Paths given as objects: (Resolve-Path x).Path; the location's, (Get-Location).Path and $PWD.Path, as text
         if matches!(lower.as_str(), "path" | "providerpath") && returns_path(target) {
             return self.expr(target);
         }
         if matches!(lower.as_str(), "path" | "providerpath") && is_location(target) {
             return Ex::atom("(pwd)");
-        }
-        // (A file's folder, and a folder's: .Directory and .Parent)
-        if lower == "parent" || lower == "directory" {
-            let base = self.expr(target);
-            return Ex::atom(format!("(stat {}.dir)", accessible(base)));
         }
         let base = self.expr(target);
         // (A member whose name isn't a word, as 'test:min' is, read by its name as text)

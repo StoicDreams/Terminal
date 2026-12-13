@@ -327,6 +327,28 @@ fn remove_item_env() {
     );
 }
 
+// (.Parent and .Directory were read as a file's folder whatever held them, 2026-12-13: an object's own Parent was null,
+// or the folder's whose Dir it held)
+#[test]
+fn an_objects_own_parent_and_directory() {
+    ran_as_pwsh(
+        "$p = [pscustomobject]@{ Parent = '/top'; Dir = '/top/Desktop/App'; Directory = @{ Parent = 'up'; Name = 'n' } }\n\
+         \"$($p.Parent)\"\nJoin-Path $p.Parent 'Websites'\n$p.Directory.Parent\n$p.Directory.Name\n$p.Parent = 'new'\n$p.Parent\n\
+         $h = @{ parent = @{ FullName = 'full' } }\n$h.Parent.FullName\n\"[$(@{}.Parent)]\"",
+        "/top\n/top/Websites\nup\nn\nnew\nfull\n[]\n",
+    );
+}
+
+#[test]
+fn a_files_folder_and_a_folders() {
+    ran_as_pwsh(
+        "$d = Get-Item $PSScriptRoot\nNew-Item -ItemType Directory \"$d/a/b\" | Out-Null\nSet-Content \"$d/a/b/f.txt\" 'x'\n\
+         $f = Get-Item \"$d/a/b/f.txt\"\n$f.Directory.Name\n$f.Directory.Parent.Name\n$f.Directory.Parent.FullName -eq (Get-Item \"$d/a\").FullName\n\
+         \"[$($f.Parent)]\"\n(Get-Item \"$d/a/b\").Parent.Parent.FullName -eq $d.FullName\n\"[$((Get-Item '/').Parent)]\"",
+        "b\na\nTrue\n[]\nTrue\n[]\n",
+    );
+}
+
 #[test]
 fn import_module() {
     ran_as_pwsh(
