@@ -541,12 +541,12 @@ fn commands() {
         ("./build.ps1 -Release", "./build.ps1 -Release\n"),
         ("./build.ps1 -Port 8080 -Name x", "./build.ps1 -Port (8080) -Name x\n"),
         ("& ./build.ps1 -Port 8080", "./build.ps1 -Port (8080)\n"),
-        ("pwsh ./x.ps1", "./x.ps1\n"),
-        ("pwsh -File ./x.ps1 -A 1", "./x.ps1 -A (1)\n"),
-        ("pwsh -NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -File ./x.ps1", "./x.ps1\n"),
-        ("powershell.exe -File ./x.ps1", "./x.ps1\n"),
-        ("pwsh $script", "run $script\n"),
-        ("pwsh -NoExit ./x.ps1", "./x.ps1\n"),
+        ("pwsh ./x.ps1", "run-own ./x.ps1\n"),
+        ("pwsh -File ./x.ps1 -A 1", "run-own ./x.ps1 -A (1)\n"),
+        ("pwsh -NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -File ./x.ps1", "run-own ./x.ps1\n"),
+        ("powershell.exe -File ./x.ps1", "run-own ./x.ps1\n"),
+        ("pwsh $script", "run-own $script\n"),
+        ("pwsh -NoExit ./x.ps1", "run-own ./x.ps1\n"),
         ("cargo build 2>$null", "cargo build 2> /dev/null\n"),
         ("cargo build 2>&1", "cargo build 2>&1\n"),
         ("cargo build *>&1", "cargo build 2>&1\n"),
@@ -792,4 +792,20 @@ fn values_joined_by_commas_reach_a_program_as_written() {
         ("node a.js ($a, $b)", "node a.js ([$a, $b])\n"),
         ("Write-Output a,b", "[\"a\", \"b\"]\n"),
     ]);
+}
+
+/// `pwsh -File` runs a script as a process of its own: an error that ends it gives exit code 1 and its message where
+/// the caller's errors go, and the caller goes on (2026-12-12: the error ended the caller, so a Pester test checking a
+/// script's failure failed itself, as no pwsh does).
+#[test]
+fn a_script_run_with_pwsh_file_ending_in_an_error_gives_exit_code_1_and_the_caller_goes_on() {
+    let dir = crate::testing::temp_dir("pwsh-file-error");
+    std::fs::write(dir.join("fails.ps1"), "Write-Output 'before'\nthrow 'it broke'\n").unwrap();
+    std::fs::write(dir.join("caller.ps1"), "$output = & pwsh -NoProfile -File ./fails.ps1 2>&1\nWrite-Output \"code $LASTEXITCODE\"\nWrite-Output ($output -join '|')\nWrite-Output 'after'\n").unwrap();
+    let (out, err, code) = crate::testing::run(&dir, "./caller.ps1");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "code 1", "{out}{err}");
+    assert!(lines[1].starts_with("before|it broke"), "{out}");
+    assert_eq!(lines[2], "after");
+    assert_eq!((err.as_str(), code), ("", 0));
 }

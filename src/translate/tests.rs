@@ -62,7 +62,7 @@ fn commands_and_locations() {
     assert_eq!(t("npm run test:local-cdn"), "npm run test:local-cdn\n");
     assert_eq!(t("Push-Location webapp; trunk build --release; Pop-Location"), "pushd webapp\ntrunk build --release\npopd\n");
     assert_eq!(t("./scripts/publish-all.ps1 \"$comment\" -SkipMyFiCDN -Push"), "./scripts/publish-all.ps1 \"$comment\" -SkipMyFiCDN -Push\n");
-    assert_eq!(t("pwsh -NoProfile -File ./PowerShell/StressTests.ps1 -Days 14"), "./PowerShell/StressTests.ps1 -Days (14)\n");
+    assert_eq!(t("pwsh -NoProfile -File ./PowerShell/StressTests.ps1 -Days 14"), "run-own ./PowerShell/StressTests.ps1 -Days (14)\n");
     assert_eq!(t("& $tool --version; & { 'block' }; . ./vars.ps1"), "run $tool --version\nrun {\n    \"block\"\n}\nsource ./vars.ps1\n");
     assert_eq!(t("cargo build 2>$null; cargo test *>&1 | Out-Null; npm ci > log.txt"), "cargo build 2> /dev/null\ncargo test 2>&1 | ignore\nnpm ci > log.txt\n");
     assert_eq!(t("ls -la; rm -rf target; sort"), "ls -la\nrm -rf target\nsort\n");

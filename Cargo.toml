@@ -1,6 +1,6 @@
 [package]
 name = "proxsh"
-version = "0.1.5"
+version = "0.1.6"
 description = "Proxy Terminal: a cross-platform shell with built-in commands, a language people already know, and a translator from PowerShell"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -21,6 +21,10 @@ default = ["pester"]
 # Runs PowerShell's Pester tests (`*.Tests.ps1`, Invoke-Pester) itself; without it they're refused, so a program running
 # them uses PowerShell's own Pester
 pester = []
+
+[dependencies]
+# Fabric's own regular expressions, in .NET's dialect (PowerShell's -match, -replace, -split and Select-String)
+fabric_regex = { version = "0.1", features = ["dotnet"] }
 
 [lib]
 name = "proxsh"

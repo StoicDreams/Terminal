@@ -189,7 +189,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "ends-with", "env", "eprint", "exists", "false", "first", "float", "format", "from-json", "get", "help", "history",
     "ignore", "index-of", "int", "join", "join-path", "last", "len", "like", "lines", "list", "ls", "lower", "math",
     "max", "measure", "min", "mkdir", "mv", "popd", "print", "pushd", "pwd", "range", "realpath", "regex-escape",
-    "replace", "reverse", "rm", "round", "run", "save", "set", "skip", "sleep", "sort", "source", "split",
+    "replace", "reverse", "rm", "round", "run", "run-own", "save", "set", "skip", "sleep", "sort", "source", "split",
     "starts-with", "stat", "str", "substr", "sum", "tempdir", "test", "to-json", "touch", "trim", "trim-end",
     "trim-start", "true", "unique", "upper", "where", "which", "tee", "uptime", "truncate", "compare", "zip", "unzip",
 ];
@@ -1818,7 +1818,8 @@ impl Emitter {
         if bare_safe(name) { name.to_string() } else { format!("run {}", quote(name)) }
     }
 
-    /// `pwsh -File script.ps1 args`: the script, run here.
+    /// `pwsh -File script.ps1 args`: the script, run here as a process of its own runs it (`run-own`): an error that
+    /// ends it is said and gives exit code 1, and what ran it goes on.
     fn pwsh(&mut self, args: &[Arg], redirects: &str) -> String {
         let mut i = 0;
         while i < args.len() {
@@ -1839,13 +1840,16 @@ impl Emitter {
                     let Some(script) = literal_text(v) else {
                         let what = self.word(v);
                         let args = self.native_args(&args[i + 1..], true);
-                        return format!("run {what}{args}{redirects}");
+                        return format!("run-own {what}{args}{redirects}");
                     };
                     if !script.to_lowercase().ends_with(".ps1") {
                         self.problem("pwsh running something other than a .ps1 script");
                         return String::new();
                     }
-                    return self.named_command(&script, &args[i + 1..], redirects);
+                    self.scripts.push(script.clone());
+                    let args = self.native_args(&args[i + 1..], true);
+                    let word = if bare_safe(&script) { script } else { quote(&script) };
+                    return format!("run-own {word}{args}{redirects}");
                 }
             }
         }

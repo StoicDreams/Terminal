@@ -4,4 +4,5 @@
 # The end-to-end tests' build (e2e, run by PowerShell/Publish.ps1)
 /e2e/target
 /e2e/Cargo.lock
-tmp
+tmp# Builds against the Fabric checkouts beside this repository (Libraries/), until they're on crates.io
+/.cargo/config.toml

@@ -1759,6 +1759,18 @@ impl Shell {
         self.system.find("pwsh", &path_text, &self.cwd)
     }
 
+    /// A script run as a process of its own (`run-own`) ended with `message`: said where errors go now, as that process
+    /// would write it, with exit code 1, as `pwsh -File` gives for a script a terminating error ends.
+    pub(crate) fn ended_apart(&mut self, message: String, out: &mut Out) {
+        match self.errs {
+            ErrTo::Null => {}
+            ErrTo::Out => self.emit(out, Value::Str(message)),
+            ErrTo::Term => self.write_err(&message),
+        }
+        self.status = 1;
+        self.set_global("exitcode", Value::Int(1));
+    }
+
     /// Runs a script with PowerShell, its output and exit code as a called script's: the code is $LASTEXITCODE, and
     /// doesn't stop a script for `set -e`, as a script's doesn't in PowerShell.
     fn run_with_pwsh(&mut self, pwsh: String, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {

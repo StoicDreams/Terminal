@@ -122,6 +122,7 @@ commands! {
     "env", "env", "The environment, a NAME=value line each" => sys::env;
     "which", "which [--info] [--program] names", "Where each program is (or that it's a built-in command or function); fails for one not found. --info gives objects as Get-Command does, --program looks only for programs" => sys::which;
     "run", "run command|{block} [args]", "Runs a block, script or command named by a value" => sys::run;
+    "run-own", "run-own script [args]", "Runs a script as a process of its own runs it (pwsh -File): an error that ends it is said where errors go and gives exit code 1, and what ran it goes on" => sys::run_own;
     "source", "source file|{block} [args]", "Runs a script or block in this scope, so its variables and functions stay" => sys::source;
     "set", "set [-e | +e | stop-on-error | +stop-on-error]", "Stop at any failing command (-e), at failing built-in commands (stop-on-error), or neither; with none, the variables" => sys::set;
     "sleep", "sleep seconds", "Waits" => sys::sleep;

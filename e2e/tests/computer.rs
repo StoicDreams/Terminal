@@ -138,11 +138,20 @@ fn the_computers_addresses_are_read() {
     }
 }
 
+/// (A port free when asked can be taken by another test listening or connecting at once, before this one listens:
+/// 2026-12-12, Publish failed on "Address already in use". Each try asks again, and a few in a row taken is no chance)
 #[test]
 fn a_free_port_can_be_listened_on() {
-    let port = RealSystem.free_port().unwrap();
-    assert!(port > 0);
-    std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..5 {
+        let port = RealSystem.free_port().unwrap();
+        assert!(port > 0);
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(_) => return,
+            Err(e) => taken.push(format!("{port}: {e}")),
+        }
+    }
+    panic!("no free port given could be listened on: {}", taken.join("; "));
 }
 
 #[test]

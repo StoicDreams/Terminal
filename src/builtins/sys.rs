@@ -83,6 +83,17 @@ pub fn run(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     }
 }
 
+/// Runs a script as `pwsh -File` runs it, a process of its own: an error that ends it doesn't end what ran it.
+pub fn run_own(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    match run(shell, call, out) {
+        Err(Flow::Error(message) | Flow::Fail(message)) => {
+            shell.ended_apart(message, out);
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 pub fn source(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     let mut args = call.args.into_iter();
     let Some(value) = args.next() else { return failed("source", "needs a file") };
