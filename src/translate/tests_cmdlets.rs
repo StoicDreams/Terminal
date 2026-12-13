@@ -328,6 +328,11 @@ fn remove_item() {
         ("Remove-Item a.txt b.txt", "rm a.txt b.txt\n"),
         ("Remove-Item *.log", "rm *.log\n"),
         ("ri a.txt", "rm a.txt\n"),
+        ("Remove-Item Env:APP", "env-var --remove \"APP\"\n"),
+        ("Remove-Item -Path env:\\APP", "env-var --remove \"APP\"\n"),
+        ("Remove-Item -LiteralPath \"Env:$name\"", "env-var --remove \"$name\"\n"),
+        ("Remove-Item Env:APP -ErrorAction SilentlyContinue", "env-var --set \"APP\" 2> /dev/null\n"),
+        ("ri env:/APP -Force", "env-var --remove \"APP\"\n"),
         ("rm a.txt", "rm a.txt\n"),
         ("del a.txt", "rm a.txt\n"),
         ("erase a.txt", "rm a.txt\n"),
@@ -338,6 +343,7 @@ fn remove_item() {
         ("Remove-Item src -Include *.js", "line 1: Remove-Item -Include isn't translated"),
         ("Remove-Item src -Exclude *.js", "line 1: Remove-Item -Exclude isn't translated"),
         ("Remove-Item src -Filter *.js", "line 1: Remove-Item -Filter isn't translated"),
+        ("Remove-Item Env:APP, a.txt", "line 1: Remove-Item of an environment variable with other paths isn't translated"),
     ]);
 }
 

@@ -197,7 +197,7 @@ commands! {
     "error", "error message", "Fails with the message, as Write-Error does (stopping the script under set stop-on-error)" => sys::error;
     "cpu-count", "cpu-count", "How many processors the computer has" => sys::cpu_count;
     "host-name", "host-name", "The computer's name" => sys::host_name;
-    "env-var", "env-var [--set] [--target Process|User|Machine] name [value]", "An environment variable of this process, or the user's or computer's kept ones (Windows)" => sys::env_var;
+    "env-var", "env-var [--set] [--remove] [--target Process|User|Machine] name [value]", "An environment variable of this process, or the user's or computer's kept ones (Windows)" => sys::env_var;
     "ps-modules", "ps-modules [--loaded] [names]", "PowerShell's modules installed on this computer: Name, Version and Path" => sys::ps_modules;
     "ps-block", "ps-block text", "PowerShell's text translated as a block" => sys::ps_block;
     "full-path", "full-path [--is-rooted] [--is-qualified] [--root] [--from folder] path", "A path made whole and tidied, whether or not it exists" => fs::full_path;

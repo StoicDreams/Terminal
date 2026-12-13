@@ -1333,17 +1333,7 @@ impl Emitter {
             "set-item" | "si" => {
                 let b = self.bind("Set-Item", args, &[p(&["Path", "LiteralPath"]), p(&["Value"]), sw(&["Force"])], &["Path", "Value"]);
                 let path = b.get("Path").cloned();
-                let name = match &path {
-                    Some(Expr::Str { parts, .. } | Expr::Bare(parts)) => match parts.first() {
-                        Some(StrPart::Text(t)) if t.to_lowercase().starts_with("env:") => {
-                            let mut rest = parts.clone();
-                            rest[0] = StrPart::Text(t[4..].to_string());
-                            Some(Expr::Str { parts: rest, expandable: true })
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
+                let name = path.as_ref().and_then(env_drive_name);
                 let Some(name) = name else {
                     self.problem("Set-Item on something other than an environment variable");
                     return Some(None);

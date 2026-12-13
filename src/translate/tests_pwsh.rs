@@ -315,6 +315,18 @@ fn set_item_env() {
     );
 }
 
+// (Remove-Item Env:NAME was read as a file's path, 2026-12-13: a script's `finally { Remove-Item Env:NAME }` failed
+// with "Cannot find path '<folder>/Env:NAME'")
+#[test]
+fn remove_item_env() {
+    ran_as_pwsh(
+        "$env:PROX_GONE = 'set'\ntry { 'ran' } finally { Remove-Item Env:PROX_GONE }\n\"[$env:PROX_GONE] $(Test-Path Env:PROX_GONE)\"\n\
+         try { Remove-Item Env:PROX_GONE -ErrorAction Stop } catch { \"$_\" -like \"Cannot find path 'Env:?PROX_GONE' because it does not exist.\" }\n\
+         Remove-Item Env:\\PROX_GONE -ErrorAction SilentlyContinue\n$name = 'PROX_NAMED'\nSet-Item \"Env:$name\" 'named'\nRemove-Item \"Env:$name\"\n\"[$env:PROX_NAMED]\"",
+        "ran\n[] False\nTrue\n[]\n",
+    );
+}
+
 #[test]
 fn import_module() {
     ran_as_pwsh(

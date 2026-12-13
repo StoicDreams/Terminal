@@ -274,6 +274,19 @@ fn quote(text: &str) -> String {
     }
 }
 
+/// The name in `Env:NAME` (any case, a `\` or `/` after the colon too), as the text a cmdlet's path gives for an
+/// environment variable: a name made as the script runs (`"Env:$name"`) keeps its parts. None for any other path.
+fn env_drive_name(expr: &Expr) -> Option<Expr> {
+    let (Expr::Str { parts, .. } | Expr::Bare(parts)) = expr else { return None };
+    let Some(StrPart::Text(first)) = parts.first() else { return None };
+    if !first.get(..4).is_some_and(|d| d.eq_ignore_ascii_case("env:")) {
+        return None;
+    }
+    let mut rest = parts.clone();
+    rest[0] = StrPart::Text(first[4..].trim_start_matches(['\\', '/']).to_string());
+    Some(Expr::Str { parts: rest, expandable: true })
+}
+
 fn literal_text(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Str { parts, .. } | Expr::Bare(parts) => {
@@ -2386,6 +2399,21 @@ impl Emitter {
                     if b.has(unsupported) {
                         self.problem(format!("Remove-Item -{unsupported}"));
                     }
+                }
+                // (An environment variable, on PowerShell's Env: drive, is removed: it was read as a file's path)
+                let named: Vec<Expr> = b.get("Path").into_iter().chain(b.get("LiteralPath")).chain(b.rest()).flat_map(|path| match path {
+                    Expr::Array(items) => items.clone(),
+                    other => vec![other.clone()],
+                }).collect();
+                if named.iter().any(|path| env_drive_name(path).is_some()) {
+                    let [path] = named.as_slice() else {
+                        self.problem("Remove-Item of an environment variable with other paths");
+                        return Some(None);
+                    };
+                    let name = env_drive_name(path).map(|name| self.word(&name)).unwrap_or_default();
+                    // (One that isn't there is an error, as Remove-Item says, unless the script asked for quiet)
+                    let how = if b.quiet { "--set" } else { "--remove" };
+                    return one(format!("env-var {how} {name}{}{redirects}", quiet(&b)));
                 }
                 let mut text = String::from("rm");
                 if b.has("Recurse") {

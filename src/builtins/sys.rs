@@ -278,12 +278,21 @@ fn program_output(shell: &Shell, name: &str, args: &[&str]) -> Res<Option<(i32, 
     Ok(Some((code, text.text())))
 }
 
-/// `env-var [--set] [--target Process|User|Machine] name [value]`: an environment variable of this process, or the
-/// user's or computer's kept ones (Windows keeps them; other computers have none), as
-/// [Environment]::GetEnvironmentVariable and SetEnvironmentVariable. Setting null or nothing removes one.
+/// `env-var [--set] [--remove] [--target Process|User|Machine] name [value]`: an environment variable of this
+/// process, or the user's or computer's kept ones (Windows keeps them; other computers have none), as
+/// [Environment]::GetEnvironmentVariable and SetEnvironmentVariable. Setting null or nothing removes one; --remove
+/// removes this process's, and fails for one that isn't there, as Remove-Item Env:NAME does.
 pub fn env_var(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
-    let args = super::Args::parse("env-var", call.args, &call.bare, &["set", "t|target="])?;
+    let args = super::Args::parse("env-var", call.args, &call.bare, &["set", "remove", "t|target="])?;
     let Some(name) = args.rest.first().map(Value::to_text) else { return failed("env-var", "needs a variable's name") };
+    if args.has("remove") {
+        if shell.env_var(&name).is_none() {
+            let separator = if shell.system.os() == "windows" { '\\' } else { '/' };
+            return Err(Flow::Fail(format!("Cannot find path 'Env:{separator}{name}' because it does not exist.")));
+        }
+        shell.remove_env(&name);
+        return Ok(());
+    }
     let target = args.text("target").unwrap_or_else(|| "process".into()).to_lowercase();
     let key = match target.as_str() {
         "process" => None,

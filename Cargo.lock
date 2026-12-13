@@ -10,7 +10,7 @@ checksum = "98d55edafc04782d2904060792f8825fb99719a76b5dd0deaa602776e7ac5ee1"
 
 [[package]]
 name = "proxsh"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fabric_regex",
 ]
