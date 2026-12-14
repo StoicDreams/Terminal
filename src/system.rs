@@ -783,8 +783,16 @@ pub mod played {
     }
 
     impl System for Played {
-        fn find(&self, name: &str, _path: &str, _cwd: &Path) -> Option<String> {
-            (self.programs.contains_key(name) || self.broken.iter().any(|b| b == name)).then(|| name.to_string())
+        fn find(&self, name: &str, path: &str, cwd: &Path) -> Option<String> {
+            if self.programs.contains_key(name) || self.broken.iter().any(|b| b == name) {
+                return Some(name.to_string());
+            }
+            // (A PowerShell script is a file a test put in a folder on its PATH, divided as the played computer does)
+            if !name.ends_with(".ps1") || name.contains(['/', '\\']) {
+                return None;
+            }
+            let folders = path.split(if self.os == "windows" { ';' } else { ':' });
+            folders.filter(|f| !f.is_empty()).map(|f| cwd.join(f).join(name)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
         }
 
         fn start(&self, spawn: &Spawn, window: bool, io: StartIo) -> std::io::Result<Box<dyn Running>> {

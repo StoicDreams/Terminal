@@ -474,3 +474,113 @@ fn a_pipeline_parameter_holds_what_was_piped() {
         "A=1\nB=2\ngot 2\ngot 5\n",
     );
 }
+
+/// `. name` runs in its own scope what pwsh finds by that name: a script by its path or on the PATH, with its .ps1 or
+/// without, or a function; never a script in the current folder by its name alone (2026-12-14: `. opynmin` said "No such
+/// file or directory", as only a whole path was read). Get-Command finds a script named without its .ps1 too.
+#[test]
+fn dot_sourcing_finds_what_a_command_named_so_runs() {
+    ran_as_pwsh(
+        concat!(
+            "New-Item -ItemType Directory tools, on-path | Out-Null\n",
+            "Set-Content tools/lib.ps1 \"`$from = `\"lib `$args`\"`nfunction Hi { 'hi ' + `$from }\"\n",
+            "Set-Content on-path/onpath.ps1 \"`$from = `\"path `$args`\"\"\n",
+            "Set-Content here.ps1 \"'never'\"\n",
+            "$env:PATH = \"on-path\" + [IO.Path]::PathSeparator + $env:PATH\n",
+            ". ./tools/lib a b\n",
+            "$from\n",
+            "Hi\n",
+            ". \"$PSScriptRoot/tools/lib\" c\n",
+            "$from\n",
+            "onpath x\n",
+            "\"still $from\"\n",
+            ". onpath 1 2\n",
+            "$from\n",
+            ". onpath.ps1 3\n",
+            "$from\n",
+            "$name = 'onpath'\n",
+            ". $name 4\n",
+            "$from\n",
+            "function Dot($p, $q = 5) { $seen = \"p=$p q=$q args=$args\"; $seen }\n",
+            "function Outer { . Dot 1 2 3; \"$seen p=$p args=$args\" }\n",
+            "Outer x y\n",
+            "\"[$seen]\"\n",
+            "try { . here } catch { ($_.Exception.Message -split \"`n\")[0] }\n",
+            "$found = Get-Command onpath\n",
+            "\"$($found.Name) $($found.CommandType) $($found.Source.Replace(\"\\\", \"/\") -like \"*on-path/onpath.ps1\")\"\n",
+            "[bool](Get-Command here -ErrorAction SilentlyContinue)",
+        ),
+        concat!(
+            "lib a b\n",
+            "hi lib a b\n",
+            "lib c\n",
+            "still lib c\n",
+            "path 1 2\n",
+            "path 3\n",
+            "path 4\n",
+            "p=1 q=2 args=3\n",
+            "p=1 q=2 args=3 p=1 args=x y\n",
+            "[]\n",
+            "The term 'here' is not recognized as a name of a cmdlet, function, script file, or executable program.\n",
+            "onpath.ps1 ExternalScript True\n",
+            "False\n",
+        ),
+    );
+}
+
+/// What no parameter takes goes, in the order written, to $args or the ValueFromRemainingArguments parameter (which
+/// had only the first), a `-name` with its value; @args passes `-c:5` on to the parameter it names; and only a word
+/// written as a parameter names one, so `'-c'` and `--name` are values (2026-12-14).
+#[test]
+fn arguments_no_parameter_takes_stay_in_order_for_args_and_the_rest() {
+    ran_as_pwsh(
+        concat!(
+            "function Tool($name, $c) { \"name=$name c=$c rest=$($args -join '|')\" }\n",
+            "function Wrap { Tool @args }\n",
+            "Wrap -c:5 run -q:3 x\n",
+            "Wrap -c 5 -q 3 run\n",
+            "Tool -q 3 run\n",
+            "Tool run --name foo\n",
+            "Tool '-c' 3\n",
+            "$dash = '-c'\n",
+            "Tool $dash 4\n",
+            "function All([Parameter(ValueFromRemainingArguments)]$rest) { \"$($rest.Count): $($rest -join '|')\" }\n",
+            "All build -m:2 '-m:2' -c Release --no-restore\n",
+            "All\n",
+            "All one\n",
+            "All (1, 2)\n",
+            "function Some { param([string]$Name, [switch]$Q, [Parameter(Mandatory, ValueFromRemainingArguments = $true)][string[]]$More) \"$Name|$Q|$($More -join ',')\" }\n",
+            "Some a b c -Q d\n",
+            "Some -More x, y -Name z",
+        ),
+        concat!(
+            "name=run c=5 rest=-q:|3|x\n",
+            "name=run c=5 rest=-q|3\n",
+            "name=run c= rest=-q|3\n",
+            "name=run c=--name rest=foo\n",
+            "name=-c c=3 rest=\n",
+            "name=-c c=4 rest=\n",
+            "7: build|-m:|2|-m:2|-c|Release|--no-restore\n",
+            "0: \n",
+            "1: one\n",
+            "2: 1|2\n",
+            "a|True|b,c,d\n",
+            "z|False|x,y\n",
+        ),
+    );
+}
+
+/// `-name:value` reaches a program in one piece, written to it as pwsh gives it (a list variable once for each item,
+/// null not at all) or passed on by a function with @args, where pwsh's loses the name: `Invoke-Dotnet run -m:2` must
+/// work without quotes, as it does in pwsh, and `publish -m:2` with it (2026-12-14: dotnet was given `-m:` and `2`).
+#[test]
+fn a_name_and_value_joined_by_a_colon_reach_a_program_as_one() {
+    ran_as_pwsh(
+        "$n = 3\n$l = 1, 2\ngit -m:2 -a:$n -b:$l -c:1,2 -p:X=1,2 -v:$null -s:$true\ngit '-q:' 4",
+        "git -m:2 -a:3 -b:1 -b:2 -c:1,2 -p:X=1,2 -s:True\ngit -q: 4\n",
+    );
+    ran_as_pwsh(
+        "function Invoke-Git { git @args; $exe = 'git'; & $exe @args; $all = @('x') + $args; git @all }\nInvoke-Git publish -c Release -m:2 -s:$true '-k:5' --no-build",
+        "git publish -c Release -m:2 -s:True -k:5 --no-build\ngit publish -c Release -m:2 -s:True -k:5 --no-build\ngit x publish -c Release -m:2 -s:True -k:5 --no-build\n",
+    );
+}

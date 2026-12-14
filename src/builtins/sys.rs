@@ -41,10 +41,13 @@ pub fn which(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
                 continue;
             }
         }
-        match shell.system.find(&name, &path, &shell.cwd) {
+        // (A script named without its .ps1 is found, as it runs)
+        let script = || shell.ps1_named(&name, &path).filter(|_| !programs_only && crate::value::powershell_text());
+        match shell.system.find(&name, &path, &shell.cwd).or_else(|| script().map(|script| crate::value::path_text(&script))) {
             Some(found) if info => {
                 let file = found.rsplit(['/', '\\']).next().unwrap_or(&found).to_string();
-                shell.emit(out, command_info(file, "Application", found));
+                let kind = if found.to_lowercase().ends_with(".ps1") { "ExternalScript" } else { "Application" };
+                shell.emit(out, command_info(file, kind, found));
             }
             Some(found) => shell.emit(out, Value::Str(found)),
             None => missing.push(name),
@@ -102,7 +105,14 @@ pub fn source(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         return shell.run_block(block, out);
     }
     let path = path_of(shell, &value)?;
-    shell.source_file(&path, args.flat_map(Value::into_items).collect(), out)
+    let args: Vec<Value> = args.collect();
+    // (A translated script's `. name` finds a command as PowerShell does: a function, a script on the PATH, either
+    // without its .ps1)
+    if crate::value::powershell_text() && matches!(value, Value::Str(_)) {
+        let bare = call.bare.into_iter().skip(1).collect();
+        return shell.dot_source(&value.to_text(), &path, args, bare, call.input, out);
+    }
+    shell.source_file(&path, args.into_iter().flat_map(Value::into_items).collect(), out)
 }
 
 pub fn set(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {

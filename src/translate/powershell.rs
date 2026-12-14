@@ -150,6 +150,8 @@ pub struct Param {
     pub pipeline: bool,
     /// `[Parameter(Mandatory)]`
     pub mandatory: bool,
+    /// `[Parameter(ValueFromRemainingArguments)]`: it takes every argument no other parameter does
+    pub remaining: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -788,7 +790,7 @@ impl<'a> P<'a> {
             }
             let mut switch = false;
             let mut param_ty = None;
-            let (mut pipeline, mut mandatory) = (false, false);
+            let (mut pipeline, mut mandatory, mut remaining) = (false, false, false);
             loop {
                 let t = self.peek(E)?;
                 if t.kind != Tok::LBracket {
@@ -799,6 +801,7 @@ impl<'a> P<'a> {
                     if text.starts_with("[parameter") {
                         pipeline |= text.contains("valuefrompipeline") && !text.contains("valuefrompipeline=$false") && !text.contains("valuefrompipeline = $false");
                         mandatory |= text.contains("mandatory") && !text.contains("mandatory=$false") && !text.contains("mandatory = $false");
+                        remaining |= text.contains("valuefromremainingarguments") && !text.contains("valuefromremainingarguments=$false") && !text.contains("valuefromremainingarguments = $false");
                     }
                     self.pos = end;
                     self.lines(E)?;
@@ -822,7 +825,7 @@ impl<'a> P<'a> {
             } else {
                 None
             };
-            params.push(Param { name, switch, default, ty: param_ty, pipeline, mandatory });
+            params.push(Param { name, switch, default, ty: param_ty, pipeline, mandatory, remaining });
             self.lines(E)?;
             if !self.eat(E, &Tok::Comma)? && !self.is(E, &Tok::RParen)? {
                 return self.fail("needs ',' or ')' between parameters");

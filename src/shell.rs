@@ -864,7 +864,7 @@ impl Shell {
             }
             StmtKind::Params(params) => {
                 let args = self.frames.last().map(|f| f.args.clone()).unwrap_or_default();
-                let rest = self.bind(params, args, "the script")?;
+                let rest = self.bind(params, args, None, "the script")?;
                 self.set_var("args", Value::list(rest));
                 Ok(())
             }
@@ -1230,7 +1230,7 @@ impl Shell {
     }
 
     /// The PowerShell script a command's name names with `.ps1` added: by its path when it has one, else on the PATH.
-    fn ps1_named(&self, name: &str, path_text: &str) -> Option<PathBuf> {
+    pub fn ps1_named(&self, name: &str, path_text: &str) -> Option<PathBuf> {
         let script = format!("{name}.ps1");
         if name.contains('/') || name.contains('\\') {
             let path = self.path(&script);
@@ -1380,7 +1380,7 @@ impl Shell {
                 self.status = 0;
                 builtins::invoke(self, run, builtins::Call { name, args, bare, input }, out)
             }
-            Target2::Function(def) => self.call_function(&def, args, input, out),
+            Target2::Function(def) => self.call_function(&def, args, &bare, input, out),
             Target2::Script(path) => self.call_script(&path, args, out),
             Target2::Missing(name) => {
                 self.errs = errs;
@@ -1467,11 +1467,8 @@ impl Shell {
         let mut all_redirects = Vec::new();
         for (command, target) in &commands {
             let Target2::Program(program) = target else { unreachable!("only programs") };
-            let args = self.args(&command.args)?;
-            let mut texts = Vec::new();
-            for arg in args {
-                program_args(arg, &mut texts);
-            }
+            let (args, bare) = self.marked_args(&command.args)?;
+            let texts = program_texts(args, Some(&bare));
             spawns.push(self.spawn(program.clone(), texts));
             all_redirects.push(self.redirects(command)?);
         }
@@ -1587,7 +1584,7 @@ impl Shell {
 
     // Functions and scripts
 
-    fn call_function(&mut self, def: &FnDef, args: Vec<Value>, input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
+    fn call_function(&mut self, def: &FnDef, args: Vec<Value>, bare: &[bool], input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
         if self.calls >= MOST_CALLS {
             return Err(Flow::Error(format!("{}: functions called each other more than {MOST_CALLS} deep", def.name)));
         }
@@ -1595,7 +1592,7 @@ impl Shell {
         self.calls += 1;
         let options = self.options;
         let result = (|| {
-            let rest = self.bind(&def.params, args, &def.name)?;
+            let rest = self.bind(&def.params, args, Some(bare), &def.name)?;
             self.set_var("args", Value::list(rest));
             self.set_var("input", Value::list(input.unwrap_or_default()));
             self.status = 0;
@@ -1630,22 +1627,36 @@ impl Shell {
     }
 
     /// Binds arguments to parameters in the innermost scope: `--name value` (or `-Name value`, any case) by name,
-    /// switches when named, the rest in order. Gives what no parameter took.
-    fn bind(&mut self, params: &[Param], args: Vec<Value>, what: &str) -> Res<Vec<Value>> {
+    /// switches when named, the rest in order. Gives what no parameter took, in order, or binds it to the `...rest`
+    /// parameter. `bare`: which arguments were written bare, when known.
+    fn bind(&mut self, params: &[Param], args: Vec<Value>, bare: Option<&[bool]>, what: &str) -> Res<Vec<Value>> {
         let mut bound: Vec<Option<Value>> = vec![None; params.len()];
-        let mut positional = Vec::new();
-        let mut args = args.into_iter();
+        let powershell = crate::value::powershell_text();
+        // (What no name took, by its place: what may go to the parameters in order, and what may not, a `-name` no
+        // parameter has, with its value, as PowerShell keeps them)
+        let (mut positional, mut unknown) = (Vec::new(), Vec::new());
         let named = |text: &str| -> Option<usize> {
             let name = text.strip_prefix("--").or_else(|| text.strip_prefix('-'))?;
             let name = name.split(':').next().unwrap_or(name);
             params.iter().position(|p| p.name.eq_ignore_ascii_case(name) || p.name.replace('-', "").eq_ignore_ascii_case(&name.replace('-', "")))
         };
-        while let Some(arg) = args.next() {
+        // (In a translated script, only a word written as a parameter names one: `'-n'` and a variable holding it are
+        // values)
+        let quoted = |at: usize, text: &str| powershell && !text.trim_end_matches(':').contains(':') && bare.is_some_and(|bare| !bare.get(at).copied().unwrap_or(false));
+        let parameter = |at: usize, value: &Value| matches!(value, Value::Str(text) if text.strip_prefix('-').is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_')) && !quoted(at, text));
+        let mut args = args.into_iter().enumerate().peekable();
+        while let Some((at, arg)) = args.next() {
             let found = match &arg {
-                Value::Str(text) if text.starts_with('-') && !text.starts_with("---") => named(text),
+                Value::Str(text) if text.starts_with('-') && !text.starts_with("---") && !quoted(at, text) => named(text),
                 _ => None,
             };
+            // (`-Name:` with its value the next argument, as a PowerShell function's $args hold `-Name:value`, passed on
+            // with @args: 2026-12-14, the value went to no parameter, or the wrong one. A switch given so is on, and
+            // leaves its value to the next parameter, as PowerShell does there)
+            let colon = powershell && matches!(&arg, Value::Str(text) if text.len() > 2 && text.ends_with(':')) && parameter(at, &arg);
             match found {
+                Some(i) if colon && params[i].switch => bound[i] = Some(Value::Bool(true)),
+                Some(i) if colon => bound[i] = Some(args.next().map_or(Value::Null, |(_, value)| value)),
                 Some(i) if params[i].switch => {
                     let text = arg.to_text();
                     bound[i] = Some(Value::Bool(match text.split_once(':') {
@@ -1659,16 +1670,32 @@ impl Shell {
                     bound[i] = Some(Value::Str(text.split_once(':').map(|(_, v)| v.to_string()).unwrap_or_default()));
                 }
                 Some(i) => match args.next() {
-                    Some(value) => bound[i] = Some(value),
+                    Some((_, value)) => bound[i] = Some(value),
                     None => return Err(Flow::Error(format!("{what}: --{} needs a value", params[i].name))),
                 },
-                None => positional.push(arg),
+                None if powershell && bare.is_some() && parameter(at, &arg) => {
+                    unknown.push((at, arg));
+                    unknown.extend(args.next_if(|(at, next)| colon || !(parameter(*at, next) || matches!(next, Value::Str(text) if text.starts_with("--") && !quoted(*at, text) && named(text).is_some()))));
+                }
+                None => positional.push((at, arg)),
             }
         }
         let mut positional = positional.into_iter();
         for (i, param) in params.iter().enumerate() {
-            if bound[i].is_none() && !param.switch {
-                bound[i] = positional.next();
+            if bound[i].is_none() && !param.switch && !param.rest {
+                bound[i] = positional.next().map(|(_, value)| value);
+            }
+        }
+        unknown.extend(positional);
+        unknown.sort_by_key(|(at, _)| *at);
+        let mut left: Vec<Value> = unknown.into_iter().map(|(_, value)| value).collect();
+        if let Some(i) = params.iter().position(|p| p.rest) {
+            match &bound[i] {
+                None if left.is_empty() => {}
+                // (One list given for it is the list)
+                None if left.len() == 1 && matches!(left[0], Value::List(_)) => bound[i] = left.pop(),
+                None => bound[i] = Some(Value::list(std::mem::take(&mut left))),
+                Some(_) => {}
             }
         }
         // ($psbound: the parameters given, by name, as PowerShell's $PSBoundParameters)
@@ -1688,7 +1715,7 @@ impl Shell {
             self.set_var(&param.name, value);
         }
         self.set_var("psbound", Value::map(given));
-        Ok(positional.collect())
+        Ok(left)
     }
 
     fn call_script(&mut self, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
@@ -1775,9 +1802,7 @@ impl Shell {
     /// doesn't stop a script for `set -e`, as a script's doesn't in PowerShell.
     fn run_with_pwsh(&mut self, pwsh: String, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
         let mut texts = vec!["-NoProfile".to_string(), "-File".to_string(), crate::value::path_text(path)];
-        for arg in args {
-            program_args(arg, &mut texts);
-        }
+        texts.extend(program_texts(args, None));
         let spawn = self.spawn(pwsh, texts);
         let stdin = if self.stdin { Input::Inherit } else { Input::Null };
         let code = self.run_one(&spawn, stdin, out)?;
@@ -1856,6 +1881,58 @@ impl Shell {
         result
     }
 
+    /// `. name args` in a translated script: what PowerShell finds by that name, run in this scope, so the variables
+    /// and functions it sets stay. `path` is the name as a file's, for one PowerShell knows as no command.
+    pub fn dot_source(&mut self, name: &str, path: &Path, args: Vec<Value>, bare: Vec<bool>, input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
+        let command = Command {
+            name: Word { parts: vec![WordPart::Text { text: name.to_string(), bare: false }] },
+            args: Vec::new(),
+            redirects: Vec::new(),
+            program: false,
+        };
+        let items = |args: Vec<Value>| args.into_iter().flat_map(Value::into_items).collect();
+        match self.resolve(&command)? {
+            Target2::Script(script) => self.source_file(&script, items(args), out),
+            Target2::Function(def) => self.dot_function(&def, args, &bare, input, out),
+            Target2::Missing(_) if path.is_file() => self.source_file(path, items(args), out),
+            Target2::Missing(name) => {
+                self.status = 127;
+                Err(if self.trying > 0 { Flow::Error(not_recognized(&name)) } else { Flow::Fail(format!("{name}: command not found")) })
+            }
+            Target2::Builtin(..) | Target2::Program(_) => self.run_named(name, args, bare, input, out),
+        }
+    }
+
+    /// Runs a function in its caller's scope (`. name`): its parameters and variables stay there, but `$args` and the
+    /// like are the caller's own again.
+    fn dot_function(&mut self, def: &FnDef, args: Vec<Value>, bare: &[bool], input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
+        if self.calls >= MOST_CALLS {
+            return Err(Flow::Error(format!("{}: functions called each other more than {MOST_CALLS} deep", def.name)));
+        }
+        let own = ["args", "input", "psbound"].map(|name| (name, self.get_var(name)));
+        self.calls += 1;
+        let result = (|| {
+            let rest = self.bind(&def.params, args, Some(bare), &def.name)?;
+            self.set_var("args", Value::list(rest));
+            self.set_var("input", Value::list(input.unwrap_or_default()));
+            self.status = 0;
+            self.unrolled(out, |shell, out| match shell.function_body(def, out) {
+                Err(Flow::Return(value)) => {
+                    if !matches!(value, Value::Null) {
+                        shell.emit(out, value);
+                    }
+                    Ok(())
+                }
+                other => other,
+            })
+        })();
+        self.calls -= 1;
+        for (name, value) in own {
+            self.set_var(name, value);
+        }
+        result
+    }
+
     /// Runs a command named by a value with arguments, as `run` does.
     pub fn run_named(&mut self, name: &str, args: Vec<Value>, bare: Vec<bool>, input: Option<Vec<Value>>, out: &mut Out) -> Res<()> {
         let command = Command {
@@ -1870,17 +1947,14 @@ impl Shell {
                 self.status = 0;
                 builtins::invoke(self, run, builtins::Call { name, args, bare, input }, out)
             }
-            Target2::Function(def) => self.call_function(&def, args, input, out),
+            Target2::Function(def) => self.call_function(&def, args, &bare, input, out),
             Target2::Script(path) => self.call_script(&path, args, out),
             Target2::Missing(name) => {
                 self.status = 127;
                 fail(format!("{name}: command not found"))
             }
             Target2::Program(program) => {
-                let mut texts = Vec::new();
-                for arg in args {
-                    program_args(arg, &mut texts);
-                }
+                let texts = program_texts(args, Some(&bare));
                 let spawn = self.spawn(program, texts);
                 let stdin = match input {
                     Some(values) => Input::Bytes(values_text(&values).into_bytes()),
@@ -1944,12 +2018,7 @@ impl Shell {
     // Words and expressions
 
     /// A command's arguments as values: a word that is only a variable or `(...)` keeps its value; other words are
-    /// text, and a bare pattern becomes the files it matches.
-    pub fn args(&mut self, words: &[Word]) -> Res<Vec<Value>> {
-        Ok(self.marked_args(words)?.0)
-    }
-
-    /// The arguments, and which were written bare (a leading `-` making them a flag).
+    /// text, and a bare pattern becomes the files it matches. With them, which were written bare (a leading `-` making them a flag).
     pub fn marked_args(&mut self, words: &[Word]) -> Res<(Vec<Value>, Vec<bool>)> {
         let mut values = Vec::new();
         let mut bare = Vec::new();
@@ -1971,7 +2040,8 @@ impl Shell {
                 };
                 if let Some(words) = words {
                     for word in words.iter() {
-                        bare.push(matches!(word, Value::Str(s) if s.starts_with('-')));
+                        // (`--name` is no parameter's name in PowerShell)
+                        bare.push(matches!(word, Value::Str(s) if s.starts_with('-') && !(crate::value::powershell_text() && s.starts_with("--"))));
                         values.push(word.clone());
                     }
                     continue;
@@ -2487,6 +2557,34 @@ pub fn values_text(values: &[Value]) -> String {
         text.push('\n');
     }
     text
+}
+
+/// A program's arguments as the texts it's given. In a translated script a bare `-name:` and the value after it are one
+/// (`-m:2`), as they were written: a function's $args hold them apart, so `dotnet @args` passed `-m:` and `2`, which
+/// stopped a build (2026-12-14; pwsh itself loses the `-m:`). As pwsh does with `-name:$value`, a list gives one for
+/// each item, and null none. `bare`: which were written bare, when known.
+fn program_texts(args: Vec<Value>, bare: Option<&[bool]>) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut args = args.into_iter().enumerate();
+    while let Some((at, arg)) = args.next() {
+        let written = bare.is_none_or(|bare| bare.get(at).copied().unwrap_or(false));
+        let name = match &arg {
+            Value::Str(text) if written && crate::value::powershell_text() && text.len() > 2 && text.ends_with(':') && text.starts_with('-') && !text.starts_with("--") => text.clone(),
+            _ => {
+                program_args(arg, &mut texts);
+                continue;
+            }
+        };
+        match args.next() {
+            Some((_, value)) => {
+                let mut values = Vec::new();
+                program_args(value, &mut values);
+                texts.extend(values.into_iter().map(|value| format!("{name}{value}")));
+            }
+            None => texts.push(name),
+        }
+    }
+    texts
 }
 
 /// A value as a program's arguments: a list as one each, null as none.

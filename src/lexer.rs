@@ -42,7 +42,7 @@ pub enum Mode {
     EnvName,
     /// A flag before a statement's value, as `switch -i`
     Flag,
-    /// A parameter in `fn name(...)` and `params(...)`: `--` for a switch, or its name
+    /// A parameter in `fn name(...)` and `params(...)`: `--` for a switch, `...` for the rest, or its name
     Param,
     /// A map's key: a name or text in quotes
     MapKey,
@@ -82,6 +82,8 @@ pub enum TokenKind {
     Negate,
     /// `--` before a parameter: a switch
     DashDash,
+    /// `...`, before the parameter that takes the rest
+    Dots,
     Keyword(&'static str),
     Ident(String),
     Name(String),
@@ -296,6 +298,8 @@ impl Lexer {
             Mode::Flag => Ok(self.flag(p).unwrap_or_else(|| self.structure(p))),
             Mode::Param => Ok(if self.starts_with(p, "--") {
                 self.token(TokenKind::DashDash, p, p + 2)
+            } else if self.starts_with(p, "...") {
+                self.token(TokenKind::Dots, p, p + 3)
             } else {
                 self.dashed_name(p).unwrap_or_else(|| self.structure(p))
             }),
@@ -926,6 +930,7 @@ mod tests {
         assert_eq!(read("-i $x", Mode::Flag), Flag("-i".into()));
         assert_eq!(read("-i$x", Mode::Flag), Other('-'));
         assert_eq!(read("--loud)", Mode::Param), DashDash);
+        assert_eq!(read("...rest)", Mode::Param), Dots);
         assert_eq!(read("'a b': 1", Mode::MapKey), Quoted("a b".into()));
         assert_eq!(read("cases", Mode::SwitchCase), Case);
         assert_eq!(read("/= 2", Mode::Assign), Assign(AssignOp::Div));

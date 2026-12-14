@@ -991,6 +991,13 @@ impl Emitter {
                 let name = self.var_name(&p.name);
                 if p.switch {
                     format!("--{name}")
+                } else if p.remaining {
+                    // (Every argument no other parameter takes: a program's wrapper passes them on with @rest.
+                    // 2026-12-14: it had only the first)
+                    match &p.default {
+                        Some(default) => format!("...{name} = {}", self.expr(default).wrapped()),
+                        None => format!("...{name}"),
+                    }
                 } else if let Some(default) = &p.default {
                     format!("{name} = {}", self.expr(default).wrapped())
                 } else {
@@ -1884,10 +1891,19 @@ impl Emitter {
             match arg {
                 Arg::Param(name, None) => text.push_str(&format!("-{name}")),
                 // (-name:value is one argument, as PowerShell gives a program it: lsof's -sTCP:LISTEN)
-                // (A program is given True or False as PowerShell gives it them)
+                // (A program is given True or False as PowerShell gives it them, and a list written out as its text)
+                Arg::Param(name, Some(Expr::Array(items))) if items.iter().all(|item| literal_text(item).is_some()) => {
+                    let items: Vec<String> = items.iter().filter_map(literal_text).collect();
+                    text.push_str(&quote(&format!("-{name}:{}", items.join(","))));
+                }
+                // (Any other value is joined to the name as the program starts: a list gives one for each item)
+                Arg::Param(name, Some(value)) if !values && literal_bool(value).is_none() && literal_text(value).is_none() => {
+                    text.push_str(&format!("-{name}: {}", self.value_word(value)));
+                }
                 Arg::Param(name, Some(value)) => match (literal_bool(value), literal_text(value)) {
                     (Some(b), _) if values => text.push_str(&format!("-{name}:{b}")),
                     (Some(b), _) => text.push_str(&format!("-{name}:{}", if b { "True" } else { "False" })),
+                    (None, Some(v)) if v.is_empty() && values => text.push_str(&format!("-{name} \"\"")),
                     (None, Some(v)) if bare_safe(&v) => text.push_str(&format!("-{name}:{v}")),
                     (None, Some(v)) => text.push_str(&quote(&format!("-{name}:{v}"))),
                     (None, None) => text.push_str(&format!("(\"-{name}:\" + (str {}))", self.expr(value).wrapped())),
@@ -1953,9 +1969,9 @@ impl Emitter {
                         match value {
                             Some(v) => {
                                 let v = self.value_word(v);
-                                text.push_str(&format!("{} {v}", quote(&format!("-{name}:"))));
+                                text.push_str(&format!("-{name}: {v}"));
                             }
-                            None => text.push_str(&quote(&format!("-{name}"))),
+                            None => text.push_str(&format!("-{name}")),
                         }
                         i += 1;
                         continue;
@@ -1986,7 +2002,11 @@ impl Emitter {
                 }
                 Arg::Value(v) => {
                     let at = positional.next();
-                    text.push_str(&by_ref(self, at, v));
+                    // (`--name` is a value in PowerShell, though a parameter has that name)
+                    match literal_text(v) {
+                        Some(dashed) if dashed.starts_with('-') && !number_like(&dashed) => text.push_str(&quote(&dashed)),
+                        _ => text.push_str(&by_ref(self, at, v)),
+                    }
                 }
             }
             i += 1;

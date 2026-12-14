@@ -665,3 +665,10 @@ fn values_in_proxy_terminals_own_scripts_are_copied_when_changed() {
     let script = "let a = {x: {y: 1}, l: [1, 2]}\nlet b = $a\nlet b.x.y = 2\nlet b.l[0] = 9\nlet b.l += [3]\necho $a.x.y ($a.l | join ,) $b.x.y ($b.l | join ,)\nlet items = [{d: false}]\nfor i in $items { let i.d = true }\necho $items[0].d\nfn set-it(h) { let h.X = 9 }\nlet m = {}\nset-it $m\necho ($m.X == null)\nlet l = [1]\nlet l2 = $l\nvar-set l2 += ([2])\nvar-shift l2 | ignore\necho ($l | join ,) ($l2 | join ,)\nlet c = {k: {v: 1}}\nlet c2 = $c\nvar-set c2 \"k\" \"v\" = 5\necho $c.k.v $c2.k.v";
     assert_eq!(out(script), "1 1,2 2 9,2,3\nfalse\ntrue\n1 2\n1 5\n");
 }
+
+#[test]
+fn a_rest_parameter_takes_what_no_other_does() {
+    let dir = temp_dir("rest-parameter");
+    let (out, err, _) = run(&dir, "fn tool(name, ...rest, --loud) { \"$name $loud $(($rest | join \"|\")) $(($args | len))\" }; tool build a b --loud c; tool build; tool build --rest x");
+    assert_eq!((out.as_str(), err.as_str()), ("build true a|b|c 0\nbuild false  0\nbuild false x 0\n", ""));
+}

@@ -435,6 +435,7 @@ impl Parser {
                 return Ok(params);
             }
             let switch = self.eat(Mode::Param, TokenKind::DashDash)?;
+            let rest = !switch && self.eat(Mode::Param, TokenKind::Dots)?;
             let token = self.peek(Mode::DashedName)?;
             let TokenKind::Name(name) = token.kind.clone() else {
                 return self.error("needs a parameter's name");
@@ -447,7 +448,7 @@ impl Parser {
             } else {
                 None
             };
-            params.push(Param { name, switch, default });
+            params.push(Param { name, switch, rest, default });
             self.skip_space_and_lines()?;
             let token = self.peek(Mode::Structure)?;
             match token.kind {

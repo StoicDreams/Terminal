@@ -72,6 +72,8 @@ pub struct Param {
     pub name: String,
     /// `--name`: true when given, false when not
     pub switch: bool,
+    /// `...name`: every argument no other parameter takes, as a list
+    pub rest: bool,
     pub default: Option<Expr>,
 }
 
