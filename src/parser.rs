@@ -170,35 +170,45 @@ impl Parser {
     /// Statements up to `end` (a closing brace or bracket), or the end of the text.
     fn statements(&mut self, end: Option<char>) -> R<Vec<Stmt>> {
         let mut stmts = Vec::new();
-        loop {
-            loop {
-                self.skip_space_and_lines()?;
-                if !self.eat(Mode::Structure, TokenKind::Semi)? {
-                    break;
-                }
-            }
-            let token = self.peek(Mode::Structure)?;
-            match (&token.kind, closer(&token.kind), end) {
-                (TokenKind::Eof, _, None) => return Ok(stmts),
-                (TokenKind::Eof, _, Some(c)) => return self.error(format!("needs '{c}' to close what it opened")),
-                (_, Some(c), Some(e)) if c == e => return Ok(stmts),
-                (_, Some(c), _) => return self.error(format!("has a '{c}' that closes nothing")),
-                _ => {}
-            }
+        while self.more_statements(end)? {
             let line = self.lex.line_at(self.lex.pos());
             let kind = self.statement()?;
+            // (A statement ending in a block may be followed on its line)
+            let block = ends_in_block(&kind);
             stmts.push(Stmt { kind, line });
-            self.skip_space()?;
-            let token = self.peek(Mode::Structure)?;
-            match token.kind {
-                TokenKind::Eof | TokenKind::Newline | TokenKind::Semi => {}
-                _ if closer(&token.kind).is_some() && closer(&token.kind) == end => {}
-                // (A statement ending in a block may be followed on its line)
-                _ if matches!(stmts.last().map(|s| &s.kind), Some(k) if ends_in_block(k)) => {}
-                _ => {
-                    let c = self.lex.first_char(&token);
-                    return self.error(format!("has '{c}' where the statement should end"));
-                }
+            self.end_statement(end, block)?;
+        }
+        Ok(stmts)
+    }
+
+    /// Whether another statement comes before `end`, moving to it.
+    fn more_statements(&mut self, end: Option<char>) -> R<bool> {
+        loop {
+            self.skip_space_and_lines()?;
+            if !self.eat(Mode::Structure, TokenKind::Semi)? {
+                break;
+            }
+        }
+        let token = self.peek(Mode::Structure)?;
+        match (&token.kind, closer(&token.kind), end) {
+            (TokenKind::Eof, _, None) => Ok(false),
+            (TokenKind::Eof, _, Some(c)) => self.error(format!("needs '{c}' to close what it opened")),
+            (_, Some(c), Some(e)) if c == e => Ok(false),
+            (_, Some(c), _) => self.error(format!("has a '{c}' that closes nothing")),
+            _ => Ok(true),
+        }
+    }
+
+    /// Checks that the statement just read ends here, unless it ended in a `block`.
+    fn end_statement(&mut self, end: Option<char>, block: bool) -> R<()> {
+        self.skip_space()?;
+        let token = self.peek(Mode::Structure)?;
+        match token.kind {
+            TokenKind::Eof | TokenKind::Newline | TokenKind::Semi => Ok(()),
+            _ if block || (closer(&token.kind).is_some() && closer(&token.kind) == end) => Ok(()),
+            _ => {
+                let c = self.lex.first_char(&token);
+                self.error(format!("has '{c}' where the statement should end"))
             }
         }
     }
@@ -269,170 +279,31 @@ impl Parser {
         kind
     }
 
+    /// (Each statement with more to it is read by its own function: in one, every nested block took the stack of them
+    /// all, and 80 deep overflowed a thread's usual 2 MB, 2026-12-15)
     fn keyword_statement(&mut self, keyword: &'static str) -> R<StmtKind> {
         self.skip_space()?;
+        match keyword {
+            "if" => self.if_statement(),
+            "for" => self.for_statement(),
+            "while" => self.while_statement(),
+            "loop" => self.braced().map(|body| StmtKind::Loop { body }),
+            "switch" => self.switch_statement(),
+            "fn" => self.fn_statement(),
+            "let" | "global" | "script" => self.let_statement(keyword),
+            "export" => self.export_statement(),
+            "unset" => self.unset_statement(),
+            "try" => self.try_statement(),
+            _ => self.short_statement(keyword),
+        }
+    }
+
+    fn short_statement(&mut self, keyword: &'static str) -> R<StmtKind> {
         Ok(match keyword {
-            "if" => {
-                let mut branches = vec![(self.condition()?, self.braced()?)];
-                let mut otherwise = None;
-                loop {
-                    let save = self.lex.pos();
-                    self.skip_space_and_lines()?;
-                    if !self.eat_word("else")? {
-                        self.lex.reset(save);
-                        break;
-                    }
-                    self.skip_space()?;
-                    if self.eat_word("if")? {
-                        self.skip_space()?;
-                        branches.push((self.condition()?, self.braced()?));
-                    } else {
-                        otherwise = Some(self.braced()?);
-                        break;
-                    }
-                }
-                StmtKind::If { branches, otherwise }
-            }
             "else" => return self.error("has 'else' without an 'if' before it"),
-            "for" => {
-                let var = self.ident()?;
-                self.own_name(&var)?;
-                self.skip_space()?;
-                if !self.eat(Mode::Infix, TokenKind::Op(BinOp::In))? {
-                    // (At `in` with no space after it, say so after it: at the end of the text more may follow)
-                    self.eat_word("in")?;
-                    return self.error("needs 'in' after the for loop's name");
-                }
-                self.skip_space()?;
-                StmtKind::For { var, items: self.condition()?, body: self.braced()? }
-            }
-            "while" => StmtKind::While { cond: self.condition()?, body: self.braced()? },
-            "loop" => StmtKind::Loop { body: self.braced()? },
-            "switch" => {
-                let ignore_case = self.eat(Mode::Flag, TokenKind::Flag("-i".into()))?;
-                if ignore_case {
-                    self.skip_space()?;
-                }
-                let value = self.condition()?;
-                self.skip_space()?;
-                self.expect(TokenKind::LBrace, "'{' to start the cases")?;
-                let mut cases = Vec::new();
-                let mut default = None;
-                loop {
-                    self.skip_space_and_lines()?;
-                    let token = self.peek(Mode::SwitchCase)?;
-                    match token.kind {
-                        TokenKind::RBrace => {
-                            self.bump(&token);
-                            break;
-                        }
-                        TokenKind::Case => {
-                            self.bump(&token);
-                            let mut values = Vec::new();
-                            loop {
-                                self.skip_space()?;
-                                let was = self.cond;
-                                self.cond = true;
-                                values.push(self.expr()?);
-                                self.cond = was;
-                                self.skip_space()?;
-                                if !self.eat(Mode::Structure, TokenKind::Comma)? {
-                                    break;
-                                }
-                            }
-                            cases.push((values, self.braced()?));
-                        }
-                        TokenKind::Default => {
-                            self.bump(&token);
-                            default = Some(self.braced()?);
-                        }
-                        _ => return self.error("needs 'case', 'default' or '}' in a switch"),
-                    }
-                }
-                StmtKind::Switch { value, ignore_case, cases, default }
-            }
-            "fn" => {
-                let token = self.peek(Mode::DashedName)?;
-                let TokenKind::Name(name) = token.kind.clone() else {
-                    return self.error("needs the function's name");
-                };
-                self.bump(&token);
-                self.skip_space()?;
-                let params = if self.eat(Mode::Structure, TokenKind::LParen)? { self.params()? } else { Params::default() };
-                StmtKind::Fn(Rc::new(FnDef { name, params, body: self.braced()? }))
-            }
             "params" => {
                 self.expect(TokenKind::LParen, "'(' to start the parameters")?;
                 StmtKind::Params(self.params()?)
-            }
-            "let" | "global" | "script" => {
-                let name = self.ident()?;
-                self.own_name(&name)?;
-                let path = if keyword == "let" { self.accessors()? } else { Vec::new() };
-                self.skip_space()?;
-                let token = self.peek(Mode::Assign)?;
-                let TokenKind::Assign(op) = token.kind else {
-                    return self.error(format!("needs '=' after {keyword} {name}"));
-                };
-                self.bump(&token);
-                self.skip_space()?;
-                StmtKind::Let { target: Target { name, path }, op, value: self.chain()?, global: keyword == "global", script: keyword == "script" }
-            }
-            "export" => {
-                let token = self.peek(Mode::EnvName)?;
-                let TokenKind::EnvName(name) = token.kind.clone() else {
-                    return self.error("needs the environment variable's name");
-                };
-                self.bump(&token);
-                self.skip_space()?;
-                let value = if self.eat(Mode::Structure, TokenKind::Equals)? {
-                    self.skip_space()?;
-                    Some(self.word()?.unwrap_or(Word { parts: vec![] }))
-                } else {
-                    None
-                };
-                StmtKind::Export { name, value }
-            }
-            "unset" => {
-                let mut names = Vec::new();
-                while !self.at_end_of_statement()? {
-                    names.push(self.ident()?);
-                    self.skip_space()?;
-                }
-                StmtKind::Unset(names)
-            }
-            "try" => {
-                let body = self.braced()?;
-                let mut catch = None;
-                let mut finally = None;
-                let save = self.lex.pos();
-                self.skip_space_and_lines()?;
-                if self.eat_word("catch")? {
-                    self.skip_space()?;
-                    let token = self.peek(Mode::Name)?;
-                    let name = match token.kind.clone() {
-                        TokenKind::Ident(name) => {
-                            self.bump(&token);
-                            self.own_name(&name)?;
-                            name
-                        }
-                        _ => "error".into(),
-                    };
-                    catch = Some((name, self.braced()?));
-                } else {
-                    self.lex.reset(save);
-                }
-                let save = self.lex.pos();
-                self.skip_space_and_lines()?;
-                if self.eat_word("finally")? {
-                    finally = Some(self.braced()?);
-                } else {
-                    self.lex.reset(save);
-                }
-                if catch.is_none() && finally.is_none() {
-                    return self.error("needs 'catch' or 'finally' after try's block");
-                }
-                StmtKind::Try { body, catch, finally }
             }
             "throw" => StmtKind::Throw(self.chain()?),
             "return" => StmtKind::Return(self.optional_chain()?),
@@ -441,6 +312,173 @@ impl Parser {
             "continue" => StmtKind::Continue,
             _ => unreachable!("every keyword is read"),
         })
+    }
+
+    fn while_statement(&mut self) -> R<StmtKind> {
+        Ok(StmtKind::While { cond: self.condition()?, body: self.braced()? })
+    }
+
+    fn if_statement(&mut self) -> R<StmtKind> {
+        let mut branches = vec![(self.condition()?, self.braced()?)];
+        let mut otherwise = None;
+        loop {
+            let save = self.lex.pos();
+            self.skip_space_and_lines()?;
+            if !self.eat_word("else")? {
+                self.lex.reset(save);
+                break;
+            }
+            self.skip_space()?;
+            if self.eat_word("if")? {
+                self.skip_space()?;
+                branches.push((self.condition()?, self.braced()?));
+            } else {
+                otherwise = Some(self.braced()?);
+                break;
+            }
+        }
+        Ok(StmtKind::If { branches, otherwise })
+    }
+
+    fn for_statement(&mut self) -> R<StmtKind> {
+        let var = self.ident()?;
+        self.own_name(&var)?;
+        self.skip_space()?;
+        if !self.eat(Mode::Infix, TokenKind::Op(BinOp::In))? {
+            // (At `in` with no space after it, say so after it: at the end of the text more may follow)
+            self.eat_word("in")?;
+            return self.error("needs 'in' after the for loop's name");
+        }
+        self.skip_space()?;
+        Ok(StmtKind::For { var, items: self.condition()?, body: self.braced()? })
+    }
+
+    fn switch_statement(&mut self) -> R<StmtKind> {
+        let ignore_case = self.eat(Mode::Flag, TokenKind::Flag("-i".into()))?;
+        if ignore_case {
+            self.skip_space()?;
+        }
+        let value = self.condition()?;
+        self.skip_space()?;
+        self.expect(TokenKind::LBrace, "'{' to start the cases")?;
+        let mut cases = Vec::new();
+        let mut default = None;
+        loop {
+            self.skip_space_and_lines()?;
+            let token = self.peek(Mode::SwitchCase)?;
+            match token.kind {
+                TokenKind::RBrace => {
+                    self.bump(&token);
+                    break;
+                }
+                TokenKind::Case => {
+                    self.bump(&token);
+                    let mut values = Vec::new();
+                    loop {
+                        self.skip_space()?;
+                        let was = self.cond;
+                        self.cond = true;
+                        values.push(self.expr()?);
+                        self.cond = was;
+                        self.skip_space()?;
+                        if !self.eat(Mode::Structure, TokenKind::Comma)? {
+                            break;
+                        }
+                    }
+                    cases.push((values, self.braced()?));
+                }
+                TokenKind::Default => {
+                    self.bump(&token);
+                    default = Some(self.braced()?);
+                }
+                _ => return self.error("needs 'case', 'default' or '}' in a switch"),
+            }
+        }
+        Ok(StmtKind::Switch { value, ignore_case, cases, default })
+    }
+
+    fn fn_statement(&mut self) -> R<StmtKind> {
+        let token = self.peek(Mode::DashedName)?;
+        let TokenKind::Name(name) = token.kind.clone() else {
+            return self.error("needs the function's name");
+        };
+        self.bump(&token);
+        self.skip_space()?;
+        let params = if self.eat(Mode::Structure, TokenKind::LParen)? { self.params()? } else { Params::default() };
+        Ok(StmtKind::Fn(Rc::new(FnDef { name, params, body: self.braced()? })))
+    }
+
+    fn let_statement(&mut self, keyword: &'static str) -> R<StmtKind> {
+        let name = self.ident()?;
+        self.own_name(&name)?;
+        let path = if keyword == "let" { self.accessors()? } else { Vec::new() };
+        self.skip_space()?;
+        let token = self.peek(Mode::Assign)?;
+        let TokenKind::Assign(op) = token.kind else {
+            return self.error(format!("needs '=' after {keyword} {name}"));
+        };
+        self.bump(&token);
+        self.skip_space()?;
+        Ok(StmtKind::Let { target: Target { name, path }, op, value: self.chain()?, global: keyword == "global", script: keyword == "script" })
+    }
+
+    fn export_statement(&mut self) -> R<StmtKind> {
+        let token = self.peek(Mode::EnvName)?;
+        let TokenKind::EnvName(name) = token.kind.clone() else {
+            return self.error("needs the environment variable's name");
+        };
+        self.bump(&token);
+        self.skip_space()?;
+        let value = if self.eat(Mode::Structure, TokenKind::Equals)? {
+            self.skip_space()?;
+            Some(self.word()?.unwrap_or(Word { parts: vec![] }))
+        } else {
+            None
+        };
+        Ok(StmtKind::Export { name, value })
+    }
+
+    fn unset_statement(&mut self) -> R<StmtKind> {
+        let mut names = Vec::new();
+        while !self.at_end_of_statement()? {
+            names.push(self.ident()?);
+            self.skip_space()?;
+        }
+        Ok(StmtKind::Unset(names))
+    }
+
+    fn try_statement(&mut self) -> R<StmtKind> {
+        let body = self.braced()?;
+        let mut catch = None;
+        let mut finally = None;
+        let save = self.lex.pos();
+        self.skip_space_and_lines()?;
+        if self.eat_word("catch")? {
+            self.skip_space()?;
+            let token = self.peek(Mode::Name)?;
+            let name = match token.kind.clone() {
+                TokenKind::Ident(name) => {
+                    self.bump(&token);
+                    self.own_name(&name)?;
+                    name
+                }
+                _ => "error".into(),
+            };
+            catch = Some((name, self.braced()?));
+        } else {
+            self.lex.reset(save);
+        }
+        let save = self.lex.pos();
+        self.skip_space_and_lines()?;
+        if self.eat_word("finally")? {
+            finally = Some(self.braced()?);
+        } else {
+            self.lex.reset(save);
+        }
+        if catch.is_none() && finally.is_none() {
+            return self.error("needs 'catch' or 'finally' after try's block");
+        }
+        Ok(StmtKind::Try { body, catch, finally })
     }
 
     fn optional_chain(&mut self) -> R<Option<Chain>> {
@@ -597,11 +635,16 @@ impl Parser {
             _ => false,
         };
         if !value {
-            return Ok(Stage::Command(self.command(token)?));
+            return self.command(token).map(Stage::Command);
         }
         if !first {
             return self.error("needs a command after '|'; to pass a value along, start with it");
         }
+        self.whole_value().map(Stage::Expr)
+    }
+
+    /// A value that's all of its stage.
+    fn whole_value(&mut self) -> R<Expr> {
         let expr = self.expr()?;
         self.skip_space()?;
         let token = self.peek(Mode::Structure)?;
@@ -622,7 +665,7 @@ impl Parser {
             return self
                 .error("has more after a value; to run a program named by text or a variable, use: run <name> <args>");
         }
-        Ok(Stage::Expr(expr))
+        Ok(expr)
     }
 
     /// A command, `first` its first token as a stage reads it.
@@ -682,20 +725,14 @@ impl Parser {
                     self.bump(&token);
                     parts.push(WordPart::Text { text, bare: false });
                 }
-                TokenKind::StrStart => {
-                    self.bump(&token);
-                    parts.push(WordPart::Quoted(self.string()?));
-                }
-                TokenKind::Var(_) | TokenKind::SpecialVar(_) | TokenKind::DollarParen | TokenKind::DollarBrace => {
-                    parts.push(self.dollar(token, true)?);
-                }
-                TokenKind::LParen => {
-                    self.bump(&token);
-                    let block = self.paren_block()?;
-                    let accessors = self.accessors()?;
-                    parts.push(WordPart::Expr(with_accessors(Expr::Sub(block), accessors)));
-                }
-                TokenKind::LBrace if !self.cond => parts.push(WordPart::Expr(self.brace_value(token)?)),
+                TokenKind::LBrace if self.cond => break,
+                TokenKind::StrStart
+                | TokenKind::Var(_)
+                | TokenKind::SpecialVar(_)
+                | TokenKind::DollarParen
+                | TokenKind::DollarBrace
+                | TokenKind::LParen
+                | TokenKind::LBrace => parts.push(self.word_part(token)?),
                 _ => break,
             }
         }
@@ -709,6 +746,24 @@ impl Parser {
         Ok(if parts.is_empty() { None } else { Some(Word { parts }) })
     }
 
+    /// A part of a word that may hold others: text in double quotes, a variable, `(...)` or `{...}`.
+    fn word_part(&mut self, token: Token) -> R<WordPart> {
+        match token.kind {
+            TokenKind::StrStart => {
+                self.bump(&token);
+                self.string().map(WordPart::Quoted)
+            }
+            TokenKind::LParen => {
+                self.bump(&token);
+                let block = self.paren_block()?;
+                let accessors = self.accessors()?;
+                Ok(WordPart::Expr(with_accessors(Expr::Sub(block), accessors)))
+            }
+            TokenKind::LBrace => self.brace_value(token).map(WordPart::Expr),
+            _ => self.dollar(token, true),
+        }
+    }
+
     /// `{...}` as a value, at its `{`: a map when it starts with `key:` or is empty, else a block.
     fn brace_value(&mut self, open: Token) -> R<Expr> {
         self.bump(&open);
@@ -716,22 +771,29 @@ impl Parser {
         if self.eat(Mode::Structure, TokenKind::RBrace)? {
             return Ok(Expr::Map(Vec::new()));
         }
-        let mark = self.lex.pos();
-        let is_map = match self.maps.get(&mark) {
-            Some(known) => *known,
-            None => {
-                let (cond, stmt, depth) = (self.cond, self.stmt, self.depth);
-                let is_map = self.starts_map();
-                (self.cond, self.stmt, self.depth) = (cond, stmt, depth);
-                self.lex.reset(mark);
-                self.maps.insert(mark, is_map);
-                is_map
-            }
-        };
-        if !is_map {
-            self.lex.reset(open.start);
-            return Ok(Expr::Block(self.braced()?));
+        if self.is_map() {
+            return self.map_entries();
         }
+        self.lex.reset(open.start);
+        self.braced().map(Expr::Block)
+    }
+
+    /// Whether what comes next, after a `{`, is a map's first key, looked at once for each place.
+    fn is_map(&mut self) -> bool {
+        let mark = self.lex.pos();
+        if let Some(known) = self.maps.get(&mark) {
+            return *known;
+        }
+        let (cond, stmt, depth) = (self.cond, self.stmt, self.depth);
+        let is_map = self.starts_map();
+        (self.cond, self.stmt, self.depth) = (cond, stmt, depth);
+        self.lex.reset(mark);
+        self.maps.insert(mark, is_map);
+        is_map
+    }
+
+    /// A map's keys and values, and the `}` after them.
+    fn map_entries(&mut self) -> R<Expr> {
         let mut entries = Vec::new();
         loop {
             self.skip_space_and_lines()?;
@@ -846,7 +908,13 @@ impl Parser {
     fn dollar(&mut self, token: Token, accessors: bool) -> R<WordPart> {
         self.bump(&token);
         match token.kind {
-            TokenKind::DollarParen => Ok(WordPart::Expr(Expr::Sub(self.paren_block()?))),
+            TokenKind::DollarParen => self.paren_block().map(|block| WordPart::Expr(Expr::Sub(block))),
+            _ => self.variable(token.kind, accessors),
+        }
+    }
+
+    fn variable(&mut self, kind: TokenKind, accessors: bool) -> R<WordPart> {
+        match kind {
             TokenKind::DollarBrace => {
                 let name = self.ident()?;
                 let path = self.accessors()?;
@@ -987,15 +1055,11 @@ impl Parser {
         match token.kind.clone() {
             TokenKind::Eof => self.error("needs a value"),
             TokenKind::Var(_) | TokenKind::SpecialVar(_) | TokenKind::DollarParen | TokenKind::DollarBrace => {
-                match self.dollar(token, true)? {
-                    WordPart::Var(var) => Ok(Expr::Var(var)),
-                    WordPart::Expr(expr) => Ok(expr),
-                    _ => unreachable!("dollar gives a variable or a sub-expression"),
-                }
+                self.dollar_value(token)
             }
             TokenKind::StrStart => {
                 self.bump(&token);
-                Ok(Expr::Str(self.string()?))
+                self.string().map(Expr::Str)
             }
             TokenKind::Quoted(text) => {
                 self.bump(&token);
@@ -1003,29 +1067,11 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.bump(&token);
-                Ok(Expr::Sub(self.paren_block()?))
+                self.paren_block().map(Expr::Sub)
             }
             TokenKind::LBracket => {
                 self.bump(&token);
-                let mut items = Vec::new();
-                let was = self.cond;
-                self.cond = false;
-                loop {
-                    self.skip_space_and_lines()?;
-                    if self.eat(Mode::Structure, TokenKind::RBracket)? {
-                        break;
-                    }
-                    items.push(self.expr()?);
-                    self.skip_space_and_lines()?;
-                    let token = self.peek(Mode::Structure)?;
-                    match token.kind {
-                        TokenKind::Comma => self.bump(&token),
-                        TokenKind::RBracket => {}
-                        _ => return self.error("needs ',' or ']' in a list"),
-                    }
-                }
-                self.cond = was;
-                Ok(Expr::List(items))
+                self.list_items()
             }
             TokenKind::LBrace if self.cond => self.error("needs a value before '{'"),
             TokenKind::LBrace => self.brace_value(token),
@@ -1047,6 +1093,37 @@ impl Parser {
                 self.error(format!("has '{c}' where a value should be"))
             }
         }
+    }
+
+    fn dollar_value(&mut self, token: Token) -> R<Expr> {
+        match self.dollar(token, true)? {
+            WordPart::Var(var) => Ok(Expr::Var(var)),
+            WordPart::Expr(expr) => Ok(expr),
+            _ => unreachable!("dollar gives a variable or a sub-expression"),
+        }
+    }
+
+    /// A list's items and the `]` after them, its `[` already read.
+    fn list_items(&mut self) -> R<Expr> {
+        let mut items = Vec::new();
+        let was = self.cond;
+        self.cond = false;
+        loop {
+            self.skip_space_and_lines()?;
+            if self.eat(Mode::Structure, TokenKind::RBracket)? {
+                break;
+            }
+            items.push(self.expr()?);
+            self.skip_space_and_lines()?;
+            let token = self.peek(Mode::Structure)?;
+            match token.kind {
+                TokenKind::Comma => self.bump(&token),
+                TokenKind::RBracket => {}
+                _ => return self.error("needs ',' or ']' in a list"),
+            }
+        }
+        self.cond = was;
+        Ok(Expr::List(items))
     }
 }
 
@@ -1263,6 +1340,39 @@ mod tests {
             assert!(error.message.contains("nests deeper"), "{op}: {error:?}");
         }
         assert!(parse(&format!("let x = 1{}", " + 1".repeat(MAX_DEPTH / 2))).is_ok());
+    }
+
+    /// Every kind of nesting, as deep as it may go, is read on the stack a thread usually has (2 MB), on Linux
+    /// with a quarter to spare: macOS takes more for the same text (CI's overflowed at 80 nested ifs where Linux
+    /// didn't, 2026-12-15).
+    #[test]
+    fn the_deepest_nesting_is_read_on_a_threads_usual_stack() {
+        let read = || {
+            for (open, close) in [
+                ("if true {\n", "\n}"),
+                ("if false { } else {\n", "\n}"),
+                ("for x in $y {\n", "\n}"),
+                ("while true {\n", "\n}"),
+                ("loop {\n", "\n}"),
+                ("switch $x { default {\n", "\n} }"),
+                ("fn f() {\n", "\n}"),
+                ("try {\n", "\n} catch { }"),
+                ("let x = $(", ")"),
+                ("export X=$(", ")"),
+                ("return (", ")"),
+                ("echo \"$(", ")\""),
+                ("echo {\"$(echo ", ")\"}"),
+                ("echo {a: $(", ")}"),
+                ("each { ", " }"),
+            ] {
+                let nested = |depth: usize| parse(&format!("{}echo x{}", open.repeat(depth), close.repeat(depth)));
+                let deepest = (1..=MAX_DEPTH + 1).find(|&depth| nested(depth).is_err()).expect("a limit") - 1;
+                assert!(deepest >= MAX_DEPTH / 5, "{open}: {deepest}");
+                assert!(nested(deepest + 1).unwrap_err().message.contains("nests deeper"), "{open}: {:?}", nested(deepest + 1));
+            }
+        };
+        let stack = if cfg!(target_os = "linux") { 1536 * 1024 } else { 2 * 1024 * 1024 };
+        std::thread::Builder::new().stack_size(stack).spawn(read).unwrap().join().unwrap();
     }
 
     /// The work reading `source` takes: the tokens read.

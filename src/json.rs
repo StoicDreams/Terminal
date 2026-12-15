@@ -50,7 +50,7 @@ impl Reader {
     fn value(&mut self) -> Result<Value, String> {
         if matches!(self.peek(), Some('{' | '[')) {
             if self.depth == MAX_DEPTH {
-                return self.fail(&format!("nests deeper than {MAX_DEPTH}"));
+                return self.too_deep();
             }
             self.depth += 1;
             let value = self.nested();
@@ -60,73 +60,83 @@ impl Reader {
         self.nested()
     }
 
+    fn too_deep(&self) -> Result<Value, String> {
+        self.fail(&format!("nests deeper than {MAX_DEPTH}"))
+    }
+
     fn nested(&mut self) -> Result<Value, String> {
         match self.peek() {
-            Some('{') => {
-                self.at += 1;
-                let mut map = Map::new();
-                self.space();
-                if self.peek() == Some('}') {
-                    self.at += 1;
-                    return Ok(Value::map(map));
-                }
-                loop {
-                    self.space();
-                    let key = self.string()?;
-                    self.space();
-                    self.expect(':')?;
-                    self.space();
-                    let value = self.value()?;
-                    map.insert(key, value);
-                    self.space();
-                    match self.peek() {
-                        Some(',') => self.at += 1,
-                        Some('}') => {
-                            self.at += 1;
-                            return Ok(Value::map(map));
-                        }
-                        _ => return self.fail("needs ',' or '}'"),
-                    }
-                }
-            }
-            Some('[') => {
-                self.at += 1;
-                let mut items = Vec::new();
-                self.space();
-                if self.peek() == Some(']') {
-                    self.at += 1;
-                    return Ok(Value::list(items));
-                }
-                loop {
-                    self.space();
-                    items.push(self.value()?);
-                    self.space();
-                    match self.peek() {
-                        Some(',') => self.at += 1,
-                        Some(']') => {
-                            self.at += 1;
-                            return Ok(Value::list(items));
-                        }
-                        _ => return self.fail("needs ',' or ']'"),
-                    }
-                }
-            }
+            Some('{') => self.object(),
+            Some('[') => self.list(),
             Some('"') => self.string().map(Value::Str),
             Some('t') => self.word("true", Value::Bool(true)),
             Some('f') => self.word("false", Value::Bool(false)),
             Some('n') => self.word("null", Value::Null),
-            Some(c) if c == '-' || c.is_ascii_digit() => {
-                let start = self.at;
-                while self.peek().is_some_and(|c| c.is_ascii_digit() || "+-.eE".contains(c)) {
-                    self.at += 1;
-                }
-                let text: String = self.chars[start..self.at].iter().collect();
-                match crate::value::parse_number(&text) {
-                    Some(n) => Ok(n.value()),
-                    None => self.fail("has a number it can't read"),
-                }
-            }
+            Some(c) if c == '-' || c.is_ascii_digit() => self.number(),
             _ => self.fail("needs a value"),
+        }
+    }
+
+    fn object(&mut self) -> Result<Value, String> {
+        self.at += 1;
+        let mut map = Map::new();
+        self.space();
+        if self.peek() == Some('}') {
+            self.at += 1;
+            return Ok(Value::map(map));
+        }
+        loop {
+            self.space();
+            let key = self.string()?;
+            self.space();
+            self.expect(':')?;
+            self.space();
+            let value = self.value()?;
+            map.insert(key, value);
+            self.space();
+            match self.peek() {
+                Some(',') => self.at += 1,
+                Some('}') => {
+                    self.at += 1;
+                    return Ok(Value::map(map));
+                }
+                _ => return self.fail("needs ',' or '}'"),
+            }
+        }
+    }
+
+    fn list(&mut self) -> Result<Value, String> {
+        self.at += 1;
+        let mut items = Vec::new();
+        self.space();
+        if self.peek() == Some(']') {
+            self.at += 1;
+            return Ok(Value::list(items));
+        }
+        loop {
+            self.space();
+            items.push(self.value()?);
+            self.space();
+            match self.peek() {
+                Some(',') => self.at += 1,
+                Some(']') => {
+                    self.at += 1;
+                    return Ok(Value::list(items));
+                }
+                _ => return self.fail("needs ',' or ']'"),
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<Value, String> {
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_digit() || "+-.eE".contains(c)) {
+            self.at += 1;
+        }
+        let text: String = self.chars[start..self.at].iter().collect();
+        match crate::value::parse_number(&text) {
+            Some(n) => Ok(n.value()),
+            None => self.fail("has a number it can't read"),
         }
     }
 
@@ -404,6 +414,7 @@ mod tests {
         assert!(read(&deep).unwrap_err().contains("nests deeper than 1024"));
         let allowed = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
         assert!(read(&allowed).is_ok());
+        assert!(read(&format!("{}1{}", "{\"a\":".repeat(MAX_DEPTH), "}".repeat(MAX_DEPTH))).is_ok());
         assert!(read(&format!("{}1{}", "{\"a\":".repeat(2000), "}".repeat(2000))).is_err());
     }
 
