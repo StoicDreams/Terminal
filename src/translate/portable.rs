@@ -644,7 +644,7 @@ impl Emitter {
                         self.catch = false;
                         self.in_process = false;
                         let mut lines = Vec::new();
-                        if !params.is_empty() {
+                        if !params.is_empty() || params.advanced {
                             lines.push(format!("params({})", self.params(&params)));
                         }
                         lines.extend(self.statements(&body));

@@ -194,7 +194,7 @@ fn a_setting_the_runner_hasnt_hands_the_whole_run_to_powershells_pester() {
     });
     let (mut shell, out, err) = shell_in(&dir, system);
     let code = shell.run_file(&dir.join("run.ps1"), Vec::new());
-    assert_eq!((untimed(&out.text()).as_str(), err.text().as_str(), code), ("Pester itself ran\nPassed 1 Fine.passes 1\n", "", 0));
+    assert_eq!((untimed(&out.text()).as_str(), err.text().as_str(), code), ("Pester itself ran\nPassed 1 Fine.passes 1\n", "proxsh: the Pester run can't be fully converted from PowerShell:\n  Pester's CodeCoverage.Enabled isn't followed by Proxy Terminal's runner\nproxsh: running it with pwsh instead.\n", 0));
 }
 
 /// What PowerShell's Pester wrote back of the files it ran (B ran, D's discovery failed), as the played pwsh writes it.
@@ -247,7 +247,8 @@ fn only_the_files_it_cant_translate_go_to_powershells_pester() {
     });
     let (mut shell, out, err) = shell_in(&dir, system);
     let code = shell.run_file(&dir.join("run.ps1"), Vec::new());
-    assert_eq!((err.text().as_str(), code), ("", 0));
+    let said = |path: &str, line: usize| format!("proxsh: {path} can't be fully converted from PowerShell:\n  line {line}: [System.Net.HttpListener]::new() isn't translated\nproxsh: running it with pwsh instead.\n");
+    assert_eq!((err.text(), code), (said(&b, 4) + &said(&d, 2), 0));
     assert_eq!(
         untimed(&out.text()),
         format!(

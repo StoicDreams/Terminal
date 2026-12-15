@@ -40,13 +40,23 @@ pub fn action(args: &[String]) -> Action {
         let lower = arg.to_lowercase();
         match lower.as_str() {
             // PowerShell's own switches, which a program calling pwsh gives: none change what runs
-            "-noprofile" | "-nop" | "-nologo" | "-noexit" | "--proxy-terminal" => i += 1,
+            "-noprofile" | "-nop" | "-nologo" | "-noexit" => i += 1,
+            "--proxy-terminal" => {
+                crate::shell::set_hosted();
+                i += 1;
+            }
             // (-NonInteractive: nothing is asked for, as PowerShell refuses Read-Host so)
             "-noninteractive" | "-noni" => {
                 crate::shell::set_non_interactive(true);
                 i += 1;
             }
-            "-executionpolicy" | "-ep" => i += 2,
+            // (For PowerShell, when it runs the script instead)
+            "-executionpolicy" | "-ep" => {
+                if let Some(policy) = args.get(i + 1) {
+                    crate::shell::set_execution_policy(policy);
+                }
+                i += 2;
+            }
             // (PowerShell's -File: the file is PowerShell, named .ps1 or not, unless it's one of Proxy Terminal's own)
             "-file" | "-f" if i + 1 < args.len() => {
                 let file = PathBuf::from(&args[i + 1]);
@@ -132,21 +142,10 @@ pub fn run(action: Action, config: Config) -> i32 {
         Action::Script { file, args, powershell } => Shell::new(config).run_file_as(&file, args, powershell),
         Action::Command { text, powershell, args } => {
             let mut shell = Shell::new(config);
-            shell.set_args(args);
             if powershell {
-                match crate::translate::powershell(&text) {
-                    Ok(translated) => {
-                        crate::value::set_powershell_text(true);
-                        let code = shell.run_source(&translated.text);
-                        shell.end_formatting();
-                        code
-                    }
-                    Err(refused) => {
-                        shell.write_err(&format!("proxsh: can't run this without PowerShell: {refused}"));
-                        1
-                    }
-                }
+                shell.run_powershell(&text, args)
             } else {
+                shell.set_args(args);
                 shell.run_source(&text)
             }
         }
@@ -244,6 +243,6 @@ mod tests {
         let out = Captured::default();
         let code = run(Action::Command { text: "Get-Counter".into(), powershell: true, args: vec![] }, config(&out));
         assert_eq!(code, 1);
-        assert!(out.text().contains("can't run this without PowerShell: line 1: the cmdlet Get-Counter isn't translated"));
+        assert!(out.text().contains("  line 1: the cmdlet Get-Counter isn't translated\nproxsh: pwsh isn't available to run it instead"), "{}", out.text());
     }
 }

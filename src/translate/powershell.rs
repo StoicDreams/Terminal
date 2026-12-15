@@ -33,8 +33,8 @@ pub enum K {
     While { cond: Chain, body: Block },
     Do { body: Block, cond: Chain, until: bool },
     Switch { value: Chain, options: Vec<String>, cases: Vec<(Option<Expr>, Block)> },
-    Function { name: String, params: Vec<Param>, body: Block },
-    Params(Vec<Param>),
+    Function { name: String, params: Params, body: Block },
+    Params(Params),
     Try { body: Block, catch: Option<Block>, finally: Option<Block> },
     Throw(Option<Chain>),
     Return(Option<Chain>),
@@ -77,7 +77,7 @@ pub struct ClassMethod {
     pub name: String,
     /// The type it returns as written (`void`, `string`), none when not written
     pub ty: Option<String>,
-    pub params: Vec<Param>,
+    pub params: Params,
     pub body: Block,
 }
 
@@ -111,7 +111,7 @@ pub struct Command {
     pub call: Call,
     pub args: Vec<Arg>,
     pub redirects: Vec<Redirect>,
-    /// The text of each argument that's values joined by commas (`a,b`), as written, by its place in `args`: what
+    /// The text of each argument that's values joined by commas (`a,b`) or `-name: value`, as written, by its place in `args`: what
     /// PowerShell gives a program for it, as it is (`--reporter=list,json` one argument, `$a,$b` not read).
     pub verbatim: Vec<(usize, String)>,
 }
@@ -139,6 +139,59 @@ pub struct Redirect {
     pub target: Option<Expr>,
 }
 
+/// A function's, script's or block's parameters.
+#[derive(Debug, Clone, Default)]
+pub struct Params {
+    pub list: Vec<Param>,
+    /// `[CmdletBinding()]`, or `[Parameter()]` on one: an argument no parameter takes is refused
+    pub advanced: bool,
+    /// `[CmdletBinding(PositionalBinding = $false)]`: only a parameter with a Position is filled by place
+    pub named_only: bool,
+}
+
+impl std::ops::Deref for Params {
+    type Target = Vec<Param>;
+
+    fn deref(&self) -> &Vec<Param> {
+        &self.list
+    }
+}
+
+impl Params {
+    /// The parameters filled by place, in order: those with a Position when any has one, else all of them.
+    pub fn places(&self) -> Vec<usize> {
+        let mut places: Vec<usize> = (0..self.list.len()).filter(|i| !self.list[*i].switch && !self.list[*i].remaining).collect();
+        if self.named_only || self.list.iter().any(|p| p.position.is_some()) {
+            places.retain(|i| self.list[*i].position.is_some());
+            places.sort_by_key(|i| self.list[*i].position);
+        }
+        places
+    }
+
+    /// The parameter `-name` names: by its name or another of its names, or the start of one that only it has.
+    pub fn named(&self, name: &str) -> Option<usize> {
+        let name = name.to_lowercase();
+        let names = |p: &Param| std::iter::once(&p.name).chain(&p.aliases).map(|n| n.to_lowercase()).collect::<Vec<_>>();
+        if let Some(whole) = self.list.iter().position(|p| names(p).contains(&name)) {
+            return Some(whole);
+        }
+        let mut starts = (0..self.list.len()).filter(|i| names(&self.list[*i]).iter().any(|n| n.starts_with(&name)));
+        starts.next().filter(|_| starts.next().is_none())
+    }
+}
+
+/// An attribute that checks a parameter (`[ValidateSet('a', 'b')]`) or lets it be empty (`[AllowNull()]`).
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// Its name in small letters
+    pub name: String,
+    pub args: Vec<Expr>,
+    /// Those given by name (`IgnoreCase = $false`), in small letters
+    pub named: Vec<(String, Expr)>,
+    /// What's in its parentheses, as written
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
@@ -152,6 +205,11 @@ pub struct Param {
     pub mandatory: bool,
     /// `[Parameter(ValueFromRemainingArguments)]`: it takes every argument no other parameter does
     pub remaining: bool,
+    /// `[Parameter(Position = 0)]`
+    pub position: Option<i64>,
+    /// `[Alias('n', 'other')]`
+    pub aliases: Vec<String>,
+    pub checks: Vec<Check>,
 }
 
 #[derive(Debug, Clone)]
@@ -420,15 +478,29 @@ impl<'a> P<'a> {
 
     fn statement(&mut self) -> R<K> {
         let t = self.peek(E)?;
-        // Attributes before a param block ([CmdletBinding()], [OutputType(...)]) say nothing the translation needs
+        // Attributes before a param block: [CmdletBinding()] says how it takes its arguments, others ([OutputType(...)])
+        // nothing the translation needs
         if t.kind == Tok::LBracket && self.lx.attribute(t.start).is_some() {
             let save = self.pos;
-            while let Some((_, end)) = self.lx.attribute(self.lx.skip(self.pos, E)) {
+            let (mut advanced, mut named_only) = (false, false);
+            while let Some((text, end)) = self.lx.attribute(self.lx.skip(self.pos, E)) {
+                let text = settings(&text);
+                if text.starts_with("[cmdletbinding(") {
+                    advanced = true;
+                    named_only |= text.contains("positionalbinding=$false");
+                }
                 self.pos = end;
                 self.lines(E)?;
             }
             if self.keyword()? == Some("param") {
-                return self.statement();
+                return Ok(match self.statement()? {
+                    K::Params(mut params) => {
+                        params.advanced |= advanced;
+                        params.named_only |= named_only;
+                        K::Params(params)
+                    }
+                    other => other,
+                });
             }
             self.pos = save;
         }
@@ -564,7 +636,7 @@ impl<'a> P<'a> {
                 } else {
                     String::new()
                 };
-                let mut params = if self.eat(E, &Tok::LParen)? { self.params()? } else { Vec::new() };
+                let mut params = if self.eat(E, &Tok::LParen)? { self.params()? } else { Params::default() };
                 let mut body = self.braced()?;
                 // (Its param block, after any comments: comment-based help often comes first)
                 if let Some(at) = body.stmts.iter().position(|s| !matches!(s.kind, K::Comment(_)))
@@ -780,28 +852,82 @@ impl<'a> P<'a> {
         if ends_statement(&self.peek(E)?.kind) { Ok(None) } else { self.chain().map(Some) }
     }
 
-    /// Parameters up to `)`: `[attributes] [type] $name = default`, by commas.
-    fn params(&mut self) -> R<Vec<Param>> {
-        let mut params = Vec::new();
+    /// An attribute from `start` to `end` with what's in its parentheses read.
+    fn check(&mut self, start: usize, end: usize) -> R<Check> {
+        let mut open = start;
+        while self.lx.at(open) != Some('(') {
+            open += 1;
+        }
+        let name = self.lx.text(start + 1, open).trim().to_lowercase();
+        let close = (open..end).rev().find(|i| self.lx.at(*i) == Some(')')).unwrap_or(end);
+        let mut check = Check { name, args: Vec::new(), named: Vec::new(), text: self.lx.text(open + 1, close) };
+        self.pos = open + 1;
         loop {
             self.lines(E)?;
             if self.eat(E, &Tok::RParen)? {
-                return Ok(params);
+                return Ok(check);
+            }
+            // (`Name = value`)
+            let from = self.lx.skip(self.pos, E);
+            let mut to = from;
+            while self.lx.at(to).is_some_and(char::is_alphanumeric) {
+                to += 1;
+            }
+            let mut equals = to;
+            while self.lx.at(equals) == Some(' ') {
+                equals += 1;
+            }
+            if to > from && self.lx.at(equals) == Some('=') {
+                self.pos = equals + 1;
+                let value = self.arg_expr()?;
+                check.named.push((self.lx.text(from, to).to_lowercase(), value));
+            } else {
+                let value = self.arg_expr()?;
+                check.args.push(value);
+            }
+            self.lines(E)?;
+            if !self.eat(E, &Tok::Comma)? && !self.is(E, &Tok::RParen)? {
+                return self.fail("needs ',' or ')' in an attribute");
+            }
+        }
+    }
+
+    /// Parameters up to `)`: `[attributes] [type] $name = default`, by commas.
+    fn params(&mut self) -> R<Params> {
+        let mut params = Vec::new();
+        let mut advanced = false;
+        loop {
+            self.lines(E)?;
+            if self.eat(E, &Tok::RParen)? {
+                return Ok(Params { list: params, advanced, named_only: false });
             }
             let mut switch = false;
             let mut param_ty = None;
             let (mut pipeline, mut mandatory, mut remaining) = (false, false, false);
+            let (mut position, mut aliases, mut checks) = (None, Vec::new(), Vec::new());
             loop {
                 let t = self.peek(E)?;
                 if t.kind != Tok::LBracket {
                     break;
                 }
                 if let Some((text, end)) = self.lx.attribute(t.start) {
-                    let text = text.to_lowercase();
-                    if text.starts_with("[parameter") {
-                        pipeline |= text.contains("valuefrompipeline") && !text.contains("valuefrompipeline=$false") && !text.contains("valuefrompipeline = $false");
-                        mandatory |= text.contains("mandatory") && !text.contains("mandatory=$false") && !text.contains("mandatory = $false");
-                        remaining |= text.contains("valuefromremainingarguments") && !text.contains("valuefromremainingarguments=$false") && !text.contains("valuefromremainingarguments = $false");
+                    let text = settings(&text);
+                    if text.starts_with("[parameter(") {
+                        let on = |name: &str| text.contains(name) && !text.contains(&format!("{name}=$false"));
+                        advanced = true;
+                        pipeline |= on("valuefrompipeline");
+                        mandatory |= on("mandatory");
+                        remaining |= on("valuefromremainingarguments");
+                        if let Some((_, at)) = text.split_once("position=") {
+                            position = position.or(at.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect::<String>().parse().ok());
+                        }
+                    } else if text.starts_with("[alias(") || text.starts_with("[validate") || text.starts_with("[allow") {
+                        let check = self.check(t.start, end)?;
+                        if check.name == "alias" {
+                            aliases.extend(check.args.iter().flat_map(literal_texts));
+                        } else {
+                            checks.push(check);
+                        }
                     }
                     self.pos = end;
                     self.lines(E)?;
@@ -825,7 +951,7 @@ impl<'a> P<'a> {
             } else {
                 None
             };
-            params.push(Param { name, switch, default, ty: param_ty, pipeline, mandatory, remaining });
+            params.push(Param { name, switch, default, ty: param_ty, pipeline, mandatory, remaining, position, aliases, checks });
             self.lines(E)?;
             if !self.eat(E, &Tok::Comma)? && !self.is(E, &Tok::RParen)? {
                 return self.fail("needs ',' or ')' between parameters");
@@ -992,7 +1118,13 @@ impl<'a> P<'a> {
                 Tok::End | Tok::NewLine | Tok::Semi | Tok::RParen | Tok::RBrace | Tok::Pipe | Tok::OrOr | Tok::AndAnd => break,
                 Tok::Parameter { name, colon } => {
                     self.pos = t.end;
+                    let apart = colon && self.peek(C)?.space_before;
                     let value = if colon { Some(self.argument()?) } else { None };
+                    // (`-name: value` is two arguments to a program, where `-name:value` is one)
+                    let written = self.lx.text(t.start, self.pos);
+                    if apart && !written.contains(['$', '"', '\'', '`', '(', '@', '{', '[', '\n', ',']) {
+                        verbatim.push((args.len(), written));
+                    }
                     args.push(Arg::Param(name, value));
                 }
                 // (-name=value and the like: a word, not a parameter)
@@ -1543,6 +1675,31 @@ impl<'a> P<'a> {
 }
 
 /// A value as a word's parts.
+/// An attribute's text in small letters without its spaces or its quoted text, to find its settings in.
+fn settings(text: &str) -> String {
+    let mut found = String::new();
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {}
+            None => found.extend(c.to_lowercase()),
+        }
+    }
+    found
+}
+
+/// The texts an attribute's argument gives: one, or a list's.
+fn literal_texts(expr: &Expr) -> Vec<String> {
+    match expr {
+        Expr::Str { parts, .. } | Expr::Bare(parts) => vec![parts.iter().map(|p| if let StrPart::Text(t) = p { t.as_str() } else { "" }).collect()],
+        Expr::Array(items) => items.iter().flat_map(literal_texts).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn to_parts(expr: Expr) -> Vec<StrPart> {
     match expr {
         Expr::Str { parts, .. } | Expr::Bare(parts) => parts,

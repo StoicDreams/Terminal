@@ -53,6 +53,58 @@ impl PartialEq for Map {
     }
 }
 
+/// An argument a splat gives (`@name`) that isn't only a value, kept whole until what takes it is known, since a
+/// function, a program and a built-in command are each given it their own way.
+pub enum Given {
+    /// A parameter's name, as written in the $args it came from (`-c`, or `-m:` with the value after it)
+    Word(String, Option<Value>),
+    /// A hashtable's key and value
+    Pair(String, Value),
+}
+
+impl Given {
+    pub fn value(self) -> Value {
+        let mut map = Map(Vec::new(), MapKind::Splat);
+        match self {
+            Given::Word(word, value) => {
+                map.insert("Word", Value::Str(word));
+                if let Some(value) = value {
+                    map.insert("Value", value);
+                }
+            }
+            Given::Pair(name, value) => {
+                map.insert("Pair", Value::Str(name));
+                map.insert("Value", value);
+            }
+        }
+        Value::map(map)
+    }
+
+    pub fn of(value: &Value) -> Option<Given> {
+        let Value::Map(map) = value else { return None };
+        let map = map.borrow();
+        if map.1 != MapKind::Splat {
+            return None;
+        }
+        let held = map.get("Value").cloned();
+        match (map.get("Word"), map.get("Pair")) {
+            (Some(word), _) => Some(Given::Word(word.to_text(), held)),
+            (_, Some(name)) => Some(Given::Pair(name.to_text(), held.unwrap_or_default())),
+            _ => None,
+        }
+    }
+
+    /// As the words a built-in command takes: `-name value`, a true one its name alone, a false one left out.
+    pub fn words(self) -> Vec<(Value, bool)> {
+        match self {
+            Given::Word(word, value) => std::iter::once((Value::Str(word), true)).chain(value.map(|v| (v, false))).collect(),
+            Given::Pair(_, Value::Bool(false)) => Vec::new(),
+            Given::Pair(name, Value::Bool(true)) => vec![(Value::Str(format!("-{name}")), true)],
+            Given::Pair(name, value) => vec![(Value::Str(format!("-{name}")), true), (value, false)],
+        }
+    }
+}
+
 impl Map {
     pub fn new() -> Self {
         Self(Vec::new(), MapKind::Object)
@@ -267,6 +319,9 @@ pub struct Items {
     pub values: Vec<Value>,
     /// The .NET type's full name, none for an array
     pub kind: Option<Rc<str>>,
+    /// For a function's or script's $args, the items written as parameters' names (`-c`, `-m:`): PowerShell marks
+    /// those, so `@args` passes them on as names, and the same text in quotes as a value
+    pub names: Option<Rc<[String]>>,
 }
 
 impl Items {
@@ -291,7 +346,7 @@ impl std::ops::DerefMut for Items {
 
 impl From<Vec<Value>> for Items {
     fn from(values: Vec<Value>) -> Self {
-        Items { values, kind: None }
+        Items { values, kind: None, names: None }
     }
 }
 
@@ -517,7 +572,7 @@ impl Value {
 
     /// A list standing for a .NET collection of this type (its full name).
     pub fn collection(items: Vec<Value>, kind: &str) -> Value {
-        Value::List(shared(Items { values: items, kind: Some(Rc::from(kind)) }))
+        Value::List(shared(Items { values: items, kind: Some(Rc::from(kind)), names: None }))
     }
 
     /// A value of this map.

@@ -71,9 +71,105 @@ pub fn ps(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     Ok(())
 }
 
-/// `kill ids`: stops processes at once (numbers, or processes from ps), as Stop-Process -Force.
-pub fn kill(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let args = Args::parse("kill", call.args, &call.bare, &["f|force"])?;
+/// The signals by name, with their numbers on Linux and on macOS.
+const SIGNALS: &[(&str, i32, i32)] = &[
+    ("HUP", 1, 1),
+    ("INT", 2, 2),
+    ("QUIT", 3, 3),
+    ("ABRT", 6, 6),
+    ("KILL", 9, 9),
+    ("USR1", 10, 30),
+    ("USR2", 12, 31),
+    ("PIPE", 13, 13),
+    ("ALRM", 14, 14),
+    ("TERM", 15, 15),
+    ("CHLD", 17, 20),
+    ("CONT", 18, 19),
+    ("STOP", 19, 17),
+    ("TSTP", 20, 18),
+    ("WINCH", 28, 28),
+];
+
+/// A signal by its number or its name (`TERM`, `sigterm`).
+fn signal_of(os: &str, text: &str) -> Option<i32> {
+    if let Ok(n) = text.parse::<i32>() {
+        return (0..=64).contains(&n).then_some(n);
+    }
+    let name = text.to_uppercase();
+    let name = name.strip_prefix("SIG").unwrap_or(&name);
+    SIGNALS.iter().find(|(n, ..)| *n == name).map(|(_, linux, macos)| if os == "macos" { *macos } else { *linux })
+}
+
+/// `kill ids`: stops processes at once (numbers, or processes from ps), as Stop-Process -Force. `kill -TERM ids`,
+/// `kill -15 ids` and `kill -s TERM ids` send them a signal, and `-- -id` is the process group of that id, as the
+/// computer's own kill takes them.
+pub fn kill(shell: &mut Shell, mut call: Call, _out: &mut Out) -> Res<()> {
+    let os = shell.system.os();
+    let mut signal = None;
+    let first = call.args.first().map(Value::to_text).unwrap_or_default();
+    if let Some(name) = first.strip_prefix('-') {
+        let (taken, name) = match name {
+            "s" | "-signal" => (2, call.args.get(1).map(Value::to_text)),
+            name => (1, Some(name.to_string())),
+        };
+        signal = name.as_deref().and_then(|name| signal_of(os, name));
+        if signal.is_none() && taken == 2 {
+            return failed("kill", format!("no signal '{}'", name.unwrap_or_default()));
+        }
+        if signal.is_some() {
+            call.args.drain(..taken);
+            call.bare.drain(..taken.min(call.bare.len()));
+        }
+    }
+    // (A process group: a number under 0, after the signal or `--`)
+    let dashes = call.args.first().is_some_and(|a| matches!(a, Value::Str(s) if s == "--"));
+    let mut groups = Vec::new();
+    if dashes || signal.is_some() {
+        call.args.drain(..usize::from(dashes));
+        call.bare.drain(..usize::from(dashes).min(call.bare.len()));
+        let group = |a: &Value| a.as_int().filter(|n| *n < -1).and_then(|n| u32::try_from(-n).ok());
+        groups = call.args.iter().filter_map(group).collect();
+        let kept: Vec<bool> = call.args.iter().map(|a| group(a).is_none()).collect();
+        let mut keep = kept.iter();
+        call.args.retain(|_| *keep.next().unwrap_or(&true));
+        let mut keep = kept.iter();
+        call.bare.retain(|_| *keep.next().unwrap_or(&true));
+    }
+    if signal.is_some() || !groups.is_empty() {
+        let signal = signal.unwrap_or(9);
+        let ids = ids_of("kill", subjects(call.input, call.args))?;
+        if ids.is_empty() && groups.is_empty() {
+            return failed("kill", "needs the processes to send the signal to");
+        }
+        let sent = ids.into_iter().map(|id| (id, false)).chain(groups.into_iter().map(|id| (id, true)));
+        let failures: Vec<String> = sent
+            .filter_map(|(id, group)| shell.system.signal(id, group, signal).err().map(|e| format!("{}{id}: {e}", if group { "-" } else { "" })))
+            .collect();
+        return if failures.is_empty() { Ok(()) } else { failed("kill", failures.join("; ")) };
+    }
+    // (Stop-Process's own ways of naming them, `-Id` and `-Name`, as `kill` is written on Windows)
+    for arg in &mut call.args {
+        if let Value::Str(text) = arg
+            && ["-id", "-name", "-processname", "-force"].iter().any(|own| text.eq_ignore_ascii_case(own))
+        {
+            *arg = Value::Str(format!("-{}", text.to_lowercase()));
+        }
+    }
+    let args = Args::parse("kill", call.args, &call.bare, &["f|force", "id=", "n|name|processname="])?;
+    if args.value("id").is_some() || args.value("name").is_some() {
+        let mut ids = args.value("id").map(|v| ids_of("kill", v.clone().into_items())).transpose()?.unwrap_or_default();
+        if let Some(names) = args.value("name") {
+            let names: Vec<String> = names.clone().into_items().iter().map(Value::to_text).collect();
+            let listed = shell.system.processes().map_err(|e| Flow::Fail(format!("kill: {e}")))?;
+            let found: Vec<u32> = listed.iter().filter(|p| names.iter().any(|n| crate::glob::matches(n, &p.name, true))).map(|p| p.id).collect();
+            if found.is_empty() {
+                return failed("kill", format!("no process named {}", names.join(", ")));
+            }
+            ids.extend(found);
+        }
+        let failures: Vec<String> = ids.into_iter().filter_map(|id| shell.system.stop(id).err().map(|e| format!("{id}: {e}"))).collect();
+        return if failures.is_empty() { Ok(()) } else { failed("kill", failures.join("; ")) };
+    }
     // (Nothing piped to it stops nothing, as Stop-Process given an empty pipeline does)
     if args.rest.is_empty() && call.input.is_none() {
         return failed("kill", "needs the processes to stop");

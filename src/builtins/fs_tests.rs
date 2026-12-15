@@ -535,13 +535,25 @@ fn file_mode_sets_permissions_from_unix_file_mode_names() {
     let mode = || std::fs::metadata(dir.join("tool")).unwrap().permissions().mode() & 0o7777;
     assert_eq!(ok_in(&dir, "file-mode tool \"UserRead, UserWrite, UserExecute\""), "");
     assert_eq!(mode(), 0o700);
-    assert_eq!(ok_in(&dir, "file-mode tool 420"), "");
-    assert_eq!(mode(), 0o644);
+    // (chmod's number, whose digits are octal: 2026-12-15, 755 was read as a decimal number, setting 1363)
+    for (number, bits) in [("755", 0o755), ("0644", 0o644), ("\"600\"", 0o600), ("0o4711", 0o4711)] {
+        assert_eq!(ok_in(&dir, &format!("file-mode tool {number}")), "");
+        assert_eq!(mode(), bits, "{number}");
+    }
+    for wrong in ["789", "77777"] {
+        let (_, err, _) = run(&dir, &format!("file-mode tool {wrong}"));
+        assert!(err.contains(&format!("'{wrong}' isn't a file mode")), "{err}");
+        assert_eq!(mode(), 0o4711, "{wrong}");
+    }
     let (_, err, _) = run(&dir, "file-mode tool \"UserRead, Everyone\"");
     assert!(err.contains("'UserRead, Everyone' isn't a file mode"), "{err}");
     std::fs::write(dir.join("t.ps1"), "[System.IO.File]::SetUnixFileMode((Join-Path $PSScriptRoot 'tool'), [System.IO.UnixFileMode]'UserRead, UserExecute')\n").unwrap();
     assert_eq!(ok_in(&dir, "./t.ps1"), "");
     assert_eq!(mode(), 0o500);
+    // (A PowerShell script's number is the number itself, as .NET takes it: 493 is 0755)
+    std::fs::write(dir.join("n.ps1"), "[System.IO.File]::SetUnixFileMode((Join-Path $PSScriptRoot 'tool'), 493)\n").unwrap();
+    assert_eq!(ok_in(&dir, "./n.ps1"), "");
+    assert_eq!(mode(), 0o755);
 }
 
 /// (Only the Linux and macOS file-mode test uses it)

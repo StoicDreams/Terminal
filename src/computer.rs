@@ -201,6 +201,13 @@ mod imp {
         if unsafe { kill(pid, 9) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
+    /// Sends a process, or a process group, a signal by its number.
+    pub fn signal(id: u32, group: bool, signal: i32) -> io::Result<()> {
+        let id = process_id(id)?;
+        // SAFETY: kill takes plain numbers; the id is over 0, so it is one process's, or its group's when negative.
+        if unsafe { kill(if group { -id } else { id }, signal) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
     /// A program run in a process group of its own, which ending it ends whole: it and the programs it started.
     pub struct Group;
 
@@ -679,6 +686,8 @@ mod imp {
 }
 
 pub use imp::{addresses, listeners, local_offset, processes, stop};
+#[cfg(unix)]
+pub use imp::signal;
 pub(crate) use imp::Group;
 
 /// A program started without waiting for it: its id, whether it has ended, and (when kept) its output and errors.

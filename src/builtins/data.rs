@@ -751,12 +751,25 @@ pub fn bits(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
 /// collection's ToArray give), which a translated script can change without changing the one it came from; any other
 /// value as it is.
 pub fn clone(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
-    let args = Args::parse("clone", call.args, &call.bare, &["to-array"])?;
+    let args = Args::parse("clone", call.args, &call.bare, &["to-array", "names="])?;
     let value = match (args.rest.first().cloned(), call.input) {
         (Some(value), _) => value,
         (None, Some(items)) => crate::shell::collapse(items),
         (None, None) => Value::Null,
     };
+    // (A map's keys written as these names are, in any case: a translated script's $PSBoundParameters, whose own names
+    // are in small letters)
+    if let (Some(names), Value::Map(map)) = (args.value("names"), &value) {
+        let names: Vec<String> = names.clone().into_items().iter().map(Value::to_text).collect();
+        let mut map = map.borrow().clone();
+        for (key, _) in &mut map.0 {
+            if let Some(name) = names.iter().find(|name| name.to_lowercase() == key.to_lowercase()) {
+                key.clone_from(name);
+            }
+        }
+        shell.emit(out, Value::map(map));
+        return Ok(());
+    }
     // (An ordered dictionary has no Clone in .NET: calling it fails, as PowerShell's method call does)
     if let Value::Map(map) = &value
         && map.borrow().1 == crate::value::MapKind::Ordered

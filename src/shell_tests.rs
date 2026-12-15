@@ -391,27 +391,79 @@ fn a_list_a_powershell_function_puts_out_goes_on_as_its_items() {
     assert_eq!(out, "n 1 2\n");
 }
 
-/// A PowerShell script the translator refuses (one using Pester's -CI, which the runner hasn't) is run with PowerShell when a translated script
-/// calls it and PowerShell is installed, its arguments passed on and its exit code its $LASTEXITCODE, which doesn't
-/// stop the caller for `set -e`; without PowerShell the call fails, naming what isn't translated (2026-12-10: a
-/// Publish run by Proxy Terminal failed calling its Pester tests' script).
+/// A PowerShell script the translator refuses (one using Pester's -CI, which the runner hasn't) is run with PowerShell
+/// when a translated script calls it and PowerShell is installed, its arguments passed on and its exit code its
+/// $LASTEXITCODE, which doesn't stop the caller for `set -e` (2026-12-10: a Publish run by Proxy Terminal failed
+/// calling its Pester tests' script). What isn't translated is said, once, and without PowerShell, that it isn't there.
 #[test]
 fn a_script_it_cant_translate_is_run_with_powershell_when_its_installed() {
     let dir = temp_dir("shell");
     std::fs::write(dir.join("pester.ps1"), "param([string]$Name, [switch]$Fast)\nInvoke-Pester -CI\n").unwrap();
-    let caller = "$PSNativeCommandUseErrorActionPreference = $true\n$a = @{ Name = 'x y'; Fast = $true }\n& (Join-Path $PSScriptRoot 'pester.ps1') @a\n\"code $LASTEXITCODE\"\n";
+    let caller = "$PSNativeCommandUseErrorActionPreference = $true\n$a = @{ Name = 'x y'; Fast = $true }\n& (Join-Path $PSScriptRoot 'pester.ps1') @a\n& $PSScriptRoot/pester.ps1 -Name \"it's\", 2 -Fast:$false\n\"code $LASTEXITCODE\"\n";
     std::fs::write(dir.join("caller.ps1"), caller).unwrap();
     let system = programs().with("pwsh", |spawn, _, out, _| {
-        let _ = writeln!(out, "pwsh {}", spawn.args[3..].join("|"));
-        assert_eq!(spawn.args[..2], ["-NoProfile", "-File"]);
-        assert!(spawn.args[2].ends_with("pester.ps1"));
+        let _ = writeln!(out, "pwsh {}", spawn.args.join("|"));
         4
     });
     let (mut shell, out, err) = shell_in(&dir, system);
     let code = shell.run_file(&dir.join("caller.ps1"), Vec::new());
-    assert_eq!((out.text().as_str(), err.text().as_str(), code), ("pwsh -Name|x y|-Fast\ncode 4\n", "", 0));
+    let script = crate::value::path_text(&dir.join("pester.ps1"));
+    assert_eq!(out.text(), format!("pwsh -NoProfile|-File|{script}|-Name|x y|-Fast:$true\npwsh -NoProfile|-Command|& '{script}' -Name @('it''s', (2)) -Fast:$false; exit $LASTEXITCODE\ncode 4\n"));
+    assert_eq!(err.text(), format!("proxsh: {script} can't be fully converted from PowerShell:\n  line 2: Invoke-Pester's -CI isn't translated\nproxsh: running it with pwsh instead.\n"));
+    assert_eq!(code, 0);
     let (_, err, _) = run(&dir, "./caller.ps1");
-    assert!(err.contains("Invoke-Pester") && err.contains("isn't translated"), "{err}");
+    assert!(err.contains("proxsh: pwsh isn't available to run it instead") && err.contains("Invoke-Pester"), "{err}");
+}
+
+/// 2026-12-15: a script proxsh was started for ran as far as it could be translated though PowerShell was there. One
+/// that can't all be, or whose dot-sourced script can't, is PowerShell's to run from the start, as a -Command is; what
+/// can't is said first, and without PowerShell, that it isn't there, then it runs as far as it can.
+#[test]
+fn a_script_started_that_cant_all_be_translated_is_powershells_to_run() {
+    let dir = temp_dir("shell");
+    std::fs::write(dir.join("bad.ps1"), "'before'\n$ExecutionContext.Host\n").unwrap();
+    std::fs::write(dir.join("lib.ps1"), "function Lib {\n  $ExecutionContext.Host\n}\n").unwrap();
+    std::fs::write(dir.join("a.ps1"), ". \"$PSScriptRoot/lib.ps1\"\n'a'\n").unwrap();
+    std::fs::write(dir.join("b.ps1"), ". (Join-Path $PSScriptRoot 'lib.ps1')\n'b'\n").unwrap();
+    std::fs::write(dir.join("fine.ps1"), "'fine'\n").unwrap();
+    let pwsh = || {
+        programs().with("pwsh", |spawn, _, out, _| {
+            let _ = writeln!(out, "pwsh {}", spawn.args.join("|"));
+            5
+        })
+    };
+    let at = |name: &str| crate::value::path_text(&dir.join(name));
+    for (name, problem) in [("bad.ps1", "line 2".to_string()), ("a.ps1", format!("{}, line 2", at("lib.ps1"))), ("b.ps1", format!("{}, line 2", at("lib.ps1")))] {
+        let (mut shell, out, err) = shell_in(&dir, pwsh());
+        let code = shell.run_file(&dir.join(name), vec!["-Name".into(), "x y".into()]);
+        assert_eq!((out.text(), code), (format!("pwsh -NoProfile|-File|{}|-Name|x y\n", at(name)), 5));
+        let said = format!("proxsh: {} can't be fully converted from PowerShell:\n  {problem}: $ExecutionContext isn't translated\n", at(name));
+        assert_eq!(err.text(), format!("{said}proxsh: running it with pwsh instead.\n"));
+        let (mut shell, out, err) = shell_in(&dir, programs());
+        let code = shell.run_file(&dir.join(name), Vec::new());
+        assert!(err.text().starts_with(&format!("{said}proxsh: pwsh isn't available to run it instead, so it runs only as far as it can be converted.\n")), "{}", err.text());
+        assert_eq!((out.text().as_str(), code), match name {
+            "bad.ps1" => ("before\n", 1),
+            "a.ps1" => ("a\n", 0),
+            _ => ("b\n", 0),
+        });
+    }
+    let (mut shell, out, err) = shell_in(&dir, pwsh());
+    assert_eq!((shell.run_file(&dir.join("fine.ps1"), Vec::new()), out.text().as_str(), err.text().as_str()), (0, "fine\n", ""));
+    let (mut shell, out, err) = shell_in(&dir, pwsh());
+    assert_eq!(shell.run_powershell("$ExecutionContext.Host", vec!["x".into()]), 5);
+    assert_eq!(out.text(), "pwsh -NoProfile|-Command|$ExecutionContext.Host|x\n");
+    assert!(err.text().contains("the command can't be fully converted"), "{}", err.text());
+}
+
+/// Task Proxy's own program is Proxy Terminal only with --proxy-terminal first, which a script starting another with
+/// the PowerShell that runs it (`(Get-Process -Id $PID).Path`) doesn't know.
+#[test]
+fn a_program_with_proxy_terminal_in_it_runs_powershells_arguments_as_it() {
+    let args = |program: &str, args: &[&str]| super::hosted_args(program, args.iter().map(|a| a.to_string()).collect(), Some("/opt/tp".into()));
+    assert_eq!(args("/opt/tp", &["-NoProfile", "-File", "a.ps1"]), ["--proxy-terminal", "-NoProfile", "-File", "a.ps1"]);
+    assert_eq!(args("/opt/tp", &["open", "x"]), ["open", "x"]);
+    assert_eq!(args("/usr/bin/pwsh", &["-NoProfile"]), ["-NoProfile"]);
 }
 
 /// A list's Add, AddRange, Insert and Clear, a StringBuilder's Append and a queue's Enqueue in a PowerShell function
@@ -671,4 +723,46 @@ fn a_rest_parameter_takes_what_no_other_does() {
     let dir = temp_dir("rest-parameter");
     let (out, err, _) = run(&dir, "fn tool(name, ...rest, --loud) { \"$name $loud $(($rest | join \"|\")) $(($args | len))\" }; tool build a b --loud c; tool build; tool build --rest x");
     assert_eq!((out.as_str(), err.as_str()), ("build true a|b|c 0\nbuild false  0\nbuild false x 0\n", ""));
+}
+
+/// 2026-12-15: `"$env.NAME"` wrote the whole environment, with any token in it, then `.NAME`.
+#[test]
+fn text_takes_one_environment_variable_never_all_of_them() {
+    assert_eq!(out("export GREETING=hi; export KEY=secret; echo \"$env.GREETING, ${env.GREETING}s $env.GREETING.txt [$env.MISSING] \\$env\"; echo $env.GREETING"), "hi, his hi.txt [] $env\nhi\n");
+    for script in ["echo \"$env\"", "echo \"${env}\"", "echo \"$env:KEY\"", "echo \"$env.\"", "echo $env:KEY", "echo x$env", "\"a $env b\""] {
+        let (out, err, code) = run(&temp_dir("shell"), &format!("export KEY=secret\n{script}"));
+        assert_eq!(out, "", "{script}");
+        assert!(code != 0 && err.contains("needs a variable's name after $env in text") && !err.contains("secret"), "{script}: {err}");
+    }
+    // (A variable named as one of the shell's own was never read: $env was the environment all the same)
+    for script in ["let env = 1", "global env = 1", "fn f(env) { }", "params(--env)", "for env in [1] { }", "try { } catch env { }"] {
+        let (_, err, code) = run(&temp_dir("shell"), script);
+        assert!(code != 0 && err.contains("can't name a variable 'env': $env is the environment"), "{script}: {err}");
+    }
+    let (_, err, _) = run(&temp_dir("shell"), "let os = \"mine\"");
+    assert!(err.contains("can't name a variable 'os': $os is the shell's own"), "{err}");
+}
+
+/// 2026-12-15: a parameter with a dash in its name couldn't be read: `$dry-run` is `$dry` and the text `-run`.
+#[test]
+fn a_parameter_with_a_dash_is_read_with_an_underscore() {
+    let dir = temp_dir("shell");
+    std::fs::write(dir.join("s.proxsh"), "params(--dry-run, out-dir = \"d\")\necho \"$dry_run $out_dir\"\nif $dry_run { echo dry }\n").unwrap();
+    let (out, err, _) = run(&dir, "./s.proxsh --dry-run --out-dir x; ./s.proxsh; fn f(a, --no-color) { echo \"$a $no_color\" }; f --no-color 1; f 2");
+    assert_eq!((out.as_str(), err.as_str()), ("true x\ndry\nfalse d\n1 true\n2 false\n", ""));
+}
+
+#[test]
+fn parameters_have_other_names_defaults_for_flags_and_places() {
+    let script = "fn f(target|t, out-dir|o = \"d\", --force|f, --color = true; target) { echo \"$target $out_dir $force $color\" }; ";
+    assert_eq!(out(&format!("{script}f a; f -t b -o x -f; f a --color:false")), "a d false true\nb x true true\na d false false\n");
+    for (call, why) in [("f a b", "f: no parameter takes 'b'"), ("f a --nope", "f: no parameter takes '--nope'"), ("f a -nope", "f: no parameter takes '-nope'")] {
+        let (shown, err, code) = run(&temp_dir("shell"), &format!("{script}{call}"));
+        assert!(shown.is_empty() && code != 0 && err.contains(why), "{call}: {err}");
+    }
+    assert_eq!(out("fn g(a, b, c; c, a) { echo \"$a $b $c\" }; g 1 2 --b 3"), "2 3 1\n");
+    let (_, err, _) = run(&temp_dir("shell"), "fn h(;) { echo ran }; h; h 1");
+    assert!(err.contains("h: no parameter takes '1'"), "{err}");
+    let (_, err, _) = run(&temp_dir("shell"), "fn h(a; b) { }");
+    assert!(err.contains("has no parameter 'b' to fill by place"), "{err}");
 }

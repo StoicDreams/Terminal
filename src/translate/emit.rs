@@ -16,7 +16,7 @@ mod pester;
 #[derive(Clone)]
 struct FnInfo {
     name: String,
-    params: Vec<Param>,
+    params: Params,
     /// Which parameters the function changes what they hold, passed by reference so the caller sees it
     by_ref: Vec<bool>,
 }
@@ -64,11 +64,15 @@ pub struct Emitter {
     /// them: PowerShell refuses such an argument, where they were dropped.
     leftovers: Vec<(Rc<std::cell::Cell<bool>>, usize, String)>,
     pub scripts: Vec<String>,
+    /// The scripts dot-sourced by a path written out (`Translation::sourced`)
+    pub sourced: Vec<String>,
     functions: HashMap<String, FnInfo>,
     /// The script's classes, by their name in small letters
     classes: HashMap<String, String>,
     /// In a class's method, whose output is only what it returns
     in_method: bool,
+    /// The script reads more of $PSBoundParameters than whether it has a name: its names are then kept as written
+    pub reads_bound: bool,
     line: usize,
     /// In a Where-Object or ForEach-Object block: `$_` is `$it`
     it: bool,
@@ -166,6 +170,22 @@ pub fn variable_name(name: &str) -> String {
     }
 }
 
+/// A script's own variable's or parameter's name, as the translation names it.
+pub(crate) fn own_variable(name: &str) -> String {
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        // (The parameters given: 2026-12-15, `F @PSBoundParameters` gave F nothing, and one set in it was lost)
+        "psboundparameters" => "psbound".into(),
+        _ if RESERVED.contains(&lower.as_str()) => format!("ps_{lower}"),
+        _ => ident_name(lower),
+    }
+}
+
+/// The name a script wrote (in small letters) for one the translation gave a `ps_` start.
+pub(crate) fn written_name(name: &str) -> &str {
+    name.strip_prefix("ps_").filter(|own| RESERVED.contains(own)).unwrap_or(name)
+}
+
 /// A name (in small letters) as a Proxy Terminal variable can be named: as it is when it is letters, digits and `_`,
 /// else with a `psv_` start and each other character as `_` and its code (`${a;b}` was written `$a;b`, running `b`).
 fn ident_name(lower: String) -> String {
@@ -185,6 +205,8 @@ fn ident_name(lower: String) -> String {
 
 /// Proxy Terminal's built-in commands that a program of the same name would be mistaken for.
 const BUILTIN_NAMES: &[&str] = &[
+    // (On Windows, where it's Stop-Process, the shell runs its own)
+    "kill",
     "basename", "bool", "cat", "cd", "clear", "contains", "count", "cp", "date", "dirname", "each", "echo",
     "ends-with", "env", "eprint", "exists", "false", "first", "float", "format", "from-json", "get", "help", "history",
     "ignore", "index-of", "int", "join", "join-path", "last", "len", "like", "lines", "list", "ls", "lower", "math",
@@ -366,16 +388,18 @@ impl Emitter {
             lenient: false,
             leftovers: Vec::new(),
             scripts: Vec::new(),
+            sourced: Vec::new(),
             functions: HashMap::new(),
             classes: HashMap::new(),
             in_method: false,
+            reads_bound: false,
             line: 0,
             it: false,
             catch: false,
             trapping: false,
             indent: 0,
             whatif: None,
-            types: HashMap::new(),
+            types: HashMap::from([("psbound".to_string(), dotnet::Kind::Dict { generic: true })]),
             made: 0,
             in_process: false,
             shown: None,
@@ -872,7 +896,7 @@ impl Emitter {
         if begin.is_none() && process.is_none() && end.is_none() {
             // (A parameter taking the pipeline holds what was piped, its last item, in a function with no process
             // block, as PowerShell binds it: 2026-12-11, `$obj | Get-KeyValues` ran with its parameter empty)
-            let piped: Vec<String> = params.iter().filter(|p| p.pipeline).map(|p| format!("if $input {{ let {} = ($input | last) }}", self.var_name(&p.name))).collect();
+            let piped: Vec<String> = params.iter().filter(|p| p.pipeline).map(|p| format!("if $input {{ let {} = ($input | last){} }}", self.var_name(&p.name), self.binds(&p.name, "($input | last)"))).collect();
             let casts = match (piped.is_empty(), casts) {
                 (true, casts) => casts,
                 (false, Some(casts)) => Some(format!("{}; {casts}", piped.join("; "))),
@@ -881,6 +905,11 @@ impl Emitter {
             return self.braces_then_first(body, casts);
         }
         self.phases(params, casts, begin, process, end)
+    }
+
+    /// A parameter bound from the pipeline added to $PSBoundParameters, when the script reads that.
+    fn binds(&self, name: &str, value: &str) -> String {
+        if self.reads_bound { format!("; let psbound[{}] = {value}", quote(name)) } else { String::new() }
     }
 
     /// A function's begin, process and end blocks in braces, after its parameters' casts.
@@ -902,7 +931,15 @@ impl Emitter {
                 Some(param) => format!("(if $input {{ $input }} else {{ [${}] }})", self.var_name(&param.name)),
                 None => "(if $input { $input } else { [null] })".to_string(),
             };
-            let bind = piped.map(|param| format!("let {} = $it", self.var_name(&param.name)));
+            let bind = piped.map(|param| {
+                let binds = self.binds(&param.name, "$it");
+                let mut given: Vec<String> = self.checks(param, "null");
+                if !binds.is_empty() {
+                    given.insert(0, binds.trim_start_matches("; ").to_string());
+                }
+                let given = if given.is_empty() { String::new() } else { format!("; if $input {{ {} }}", given.join("; ")) };
+                format!("let {} = $it{given}", self.var_name(&param.name))
+            });
             let was = std::mem::replace(&mut self.it, true);
             let in_process = std::mem::replace(&mut self.in_process, true);
             let block = self.braces_then_first(p, bind);
@@ -937,6 +974,12 @@ impl Emitter {
     /// a number. A [ref] parameter is noted, for its .Value. One line, or none when no parameter needs it.
     fn param_casts(&mut self, params: &[Param]) -> Option<String> {
         let mut lines = Vec::new();
+        // ($PSBoundParameters names them as the script declares them, where the translation's are in small letters:
+        // 2026-12-15, its keys joined or made JSON were in small letters)
+        if self.reads_bound && params.iter().any(|p| p.name.chars().any(char::is_uppercase)) {
+            let names: Vec<String> = params.iter().map(|p| quote(&p.name)).collect();
+            lines.push(format!("let psbound = (clone --names ([{}]) $psbound)", names.join(", ")));
+        }
         // (A mandatory parameter given nothing stops it before it starts, as PowerShell does when it can't ask for it,
         // naming each one missing; one bound from the pipeline is given its value later)
         let mandatory: Vec<String> = params.iter().filter(|p| p.mandatory && !p.pipeline).map(|p| quote(&p.name)).collect();
@@ -981,16 +1024,27 @@ impl Emitter {
                 _ => format!("if null != ${name} {{ let {name} = ({cast} ${name}) }}"),
             });
         }
+        // (Checked once they're of their types, as PowerShell checks them, and only when given: a default isn't.
+        // 2026-12-15, `-Environment bogus` ran a script whose ValidateSet hasn't it)
+        for param in params {
+            lines.extend(self.checks(param, "$psbound"));
+        }
         if lines.is_empty() { None } else { Some(lines.join("; ")) }
     }
 
-    fn params(&mut self, params: &[Param]) -> String {
-        params
+    fn params(&mut self, params: &Params) -> String {
+        let list = params
             .iter()
             .map(|p| {
-                let name = self.var_name(&p.name);
+                let mut name = self.var_name(&p.name);
+                for alias in p.aliases.iter().filter(|a| is_word(a)) {
+                    name.push_str(&format!("|{}", alias.to_lowercase()));
+                }
                 if p.switch {
-                    format!("--{name}")
+                    match &p.default {
+                        Some(default) => format!("--{name} = {}", self.expr(default).wrapped()),
+                        None => format!("--{name}"),
+                    }
                 } else if p.remaining {
                     // (Every argument no other parameter takes: a program's wrapper passes them on with @rest.
                     // 2026-12-14: it had only the first)
@@ -1005,7 +1059,76 @@ impl Emitter {
                 }
             })
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", ");
+        if !params.advanced {
+            return list;
+        }
+        // (The ones filled by place, in order, and no argument more: 2026-12-15, a Position was ignored, so a
+        // parameter given only by name took the first argument)
+        let places: Vec<String> = params.places().into_iter().map(|i| format!(" {}", self.var_name(&params[i].name))).collect();
+        format!("{list};{}", places.join(","))
+    }
+
+    /// A parameter's checks ([ValidateSet()] and the like, and a mandatory one given nothing), each a command that fails
+    /// as PowerShell refuses the argument. `given`: what says whether it was given, `null` when it was.
+    fn checks(&mut self, param: &Param, given: &str) -> Vec<String> {
+        let name = self.var_name(&param.name);
+        let start = format!("param-check {} {given} ${name}", quote(&param.name));
+        let mut lines = Vec::new();
+        if param.mandatory && !param.switch {
+            let ty = param.ty.as_deref().unwrap_or("").to_lowercase();
+            let ty = ty.trim_start_matches("system.");
+            let of = match ty {
+                "string" => "text",
+                "string[]" => "texts",
+                _ if ty.ends_with("[]") => "list",
+                _ => "value",
+            };
+            let allowed: Vec<&str> = param.checks.iter().filter_map(|c| c.name.strip_prefix("allow")).collect();
+            let allow = if allowed.is_empty() { String::new() } else { format!(" --allow {}", quote(&allowed.join(" "))) };
+            lines.push(format!("{start} --mandatory {of}{allow}"));
+        }
+        for check in &param.checks {
+            let mut args: Vec<String> = Vec::new();
+            for arg in &check.args {
+                if check.name != "validatescript" {
+                    args.push(self.expr(arg).wrapped());
+                }
+            }
+            let list = format!("([{}])", args.join(", "));
+            let mut text = match check.name.as_str() {
+                "validateset" => format!("{start} --set {list}"),
+                "validaterange" => format!("{start} --range {list}"),
+                "validatelength" => format!("{start} --length {list}"),
+                "validatecount" => format!("{start} --count {list}"),
+                "validatepattern" if args.len() == 1 => format!("{start} --pattern ({})", args[0]),
+                "validatescript" => match check.args.first() {
+                    Some(Expr::ScriptBlock(block)) => {
+                        let source = check.text.trim().strip_prefix('{').and_then(|t| t.rsplit_once('}')).map_or("", |(t, _)| t);
+                        format!("{start} --source {} --script {}", quote(source), self.it_block(block))
+                    }
+                    _ => {
+                        self.problem("[ValidateScript()] without a block");
+                        continue;
+                    }
+                },
+                "validatenotnull" => format!("{start} --not null"),
+                "validatenotnullorempty" => format!("{start} --not empty"),
+                "validatenotnullorwhitespace" => format!("{start} --not blank"),
+                // (What a mandatory one may be, above; and where a path's drive or trust is checked, on Windows)
+                _ => continue,
+            };
+            for (setting, value) in &check.named {
+                match setting.as_str() {
+                    "ignorecase" if matches!(value, Expr::Var(v) if v.name.eq_ignore_ascii_case("false")) => text.push_str(" --case-sensitive"),
+                    "options" if !literal_text(value).is_some_and(|t| t.to_lowercase().contains("ignorecase")) => text.push_str(" --case-sensitive"),
+                    "errormessage" => text.push_str(&format!(" --message {}", self.word(value))),
+                    _ => {}
+                }
+            }
+            lines.push(text);
+        }
+        lines
     }
 
     /// `for ($i = a; $i -lt b; $i++)`, as counting over a range.
@@ -1726,6 +1849,7 @@ impl Emitter {
                     let body = self.braces(block);
                     return Some(vec![format!("run {body}{redirects}")]);
                 }
+                self.sourced.extend(written_path(expr));
                 let what = self.word(expr);
                 let args = self.native_args(&command.args, true);
                 return Some(vec![format!("source {what}{args}{redirects}")]);
@@ -1900,13 +2024,17 @@ impl Emitter {
                 Arg::Param(name, Some(value)) if !values && literal_bool(value).is_none() && literal_text(value).is_none() => {
                     text.push_str(&format!("-{name}: {}", self.value_word(value)));
                 }
+                // (What takes it isn't known until it runs: a function or script is given the value itself, its
+                // switch set by it, and a program `-name:value`, as a hashtable's are)
+                Arg::Param(name, Some(value)) if values && (literal_bool(value).is_some() || literal_text(value).is_none_or(|text| !bare_safe(&text) && !text.is_empty()) || number_like(&self.word(value))) => {
+                    text.push_str(&format!("(splat {{{}: {}}})", quote(name), self.expr(value).wrapped()));
+                }
                 Arg::Param(name, Some(value)) => match (literal_bool(value), literal_text(value)) {
-                    (Some(b), _) if values => text.push_str(&format!("-{name}:{b}")),
                     (Some(b), _) => text.push_str(&format!("-{name}:{}", if b { "True" } else { "False" })),
                     (None, Some(v)) if v.is_empty() && values => text.push_str(&format!("-{name} \"\"")),
                     (None, Some(v)) if bare_safe(&v) => text.push_str(&format!("-{name}:{v}")),
                     (None, Some(v)) => text.push_str(&quote(&format!("-{name}:{v}"))),
-                    (None, None) => text.push_str(&format!("(\"-{name}:\" + (str {}))", self.expr(value).wrapped())),
+                    (None, None) => unreachable!("given above"),
                 },
                 Arg::Value(v) if values => text.push_str(&self.value_word(v)),
                 Arg::Value(v) => text.push_str(&self.word(v)),
@@ -1925,7 +2053,8 @@ impl Emitter {
                 Some((_, written)) => {
                     for word in written.split_whitespace() {
                         text.push(' ');
-                        text.push_str(&if bare_safe(word) { word.to_string() } else { quote(word) });
+                        // (A bare `-name:` would take the word after it as its own)
+                        text.push_str(&if bare_safe(word) && !word.ends_with(':') { word.to_string() } else { quote(word) });
                     }
                 }
                 None => text.push_str(&self.native_args(std::slice::from_ref(arg), false)),
@@ -1950,19 +2079,19 @@ impl Emitter {
         let mut i = 0;
         while i < args.len() {
             if let Arg::Param(name, _) = &args[i]
-                && let Some(at) = info.params.iter().position(|p| p.name.to_lowercase().starts_with(&name.to_lowercase()))
+                && let Some(at) = info.params.named(name)
             {
                 named.push(at);
             }
             i += 1;
         }
-        let mut positional = (0..info.params.len()).filter(|i| !named.contains(i) && !info.params[*i].switch);
+        let mut positional = info.params.places().into_iter().filter(|i| !named.contains(i));
         let mut i = 0;
         while i < args.len() {
             text.push(' ');
             match &args[i] {
                 Arg::Param(name, value) => {
-                    let known = info.params.iter().position(|p| p.name.to_lowercase().starts_with(&name.to_lowercase()));
+                    let known = info.params.named(name);
                     // (A name no parameter has goes to $args as its text, `-name:` when written with its value, as
                     // PowerShell gives a function's arguments)
                     let Some(at) = known else {
@@ -2890,7 +3019,7 @@ impl Emitter {
     /// with a param block is a function, so `&` and .Invoke() bind its arguments to its parameters.
     fn block_value(&mut self, block: &Block) -> String {
         let (params, body) = block_params(block);
-        if !params.is_empty() || reads_args(&body) {
+        if !params.is_empty() || params.advanced || reads_args(&body) {
             return self.block_function(&params, &body);
         }
         let was = std::mem::replace(&mut self.it, true);
@@ -2905,7 +3034,7 @@ impl Emitter {
 
     /// A script block as a function of its own, made where it's written, its value the function's name: run by
     /// name, its arguments are bound to its parameters and its variables are its own, as PowerShell runs a block.
-    fn block_function(&mut self, params: &[Param], body: &Block) -> String {
+    fn block_function(&mut self, params: &Params, body: &Block) -> String {
         let name = self.made_name("block");
         let param_text = self.params(params);
         let in_process = std::mem::replace(&mut self.in_process, false);
@@ -3037,8 +3166,7 @@ impl Emitter {
 
     /// A variable's name in Proxy Terminal: in small letters (PowerShell's are any case), away from its own.
     fn var_name(&self, name: &str) -> String {
-        let lower = name.to_lowercase();
-        if RESERVED.contains(&lower.as_str()) { format!("ps_{lower}") } else { ident_name(lower) }
+        own_variable(name)
     }
 
     fn var_ref(&mut self, var: &Var) -> VarRef {
@@ -3983,7 +4111,7 @@ fn passed_by_ref(param: &Param, body: &Block) -> bool {
 }
 
 /// A script block's parameters (its param block, after any comments) and the rest of it.
-fn block_params(block: &Block) -> (Vec<Param>, Block) {
+fn block_params(block: &Block) -> (Params, Block) {
     if let Some(at) = block.stmts.iter().position(|s| !matches!(s.kind, K::Comment(_)))
         && let K::Params(params) = &block.stmts[at].kind
     {
@@ -3991,7 +4119,7 @@ fn block_params(block: &Block) -> (Vec<Param>, Block) {
         body.stmts.remove(at);
         return (params.clone(), body);
     }
-    (Vec::new(), block.clone())
+    (Params::default(), block.clone())
 }
 
 /// Whether a block sets a variable (one of its own, in PowerShell, when the block is run with `&`).
@@ -4049,6 +4177,31 @@ fn chain_reads_args(chain: &Chain) -> bool {
             }
         })
     })
+}
+
+/// A path written out in a script, its `$PSScriptRoot` left as that: `"$PSScriptRoot/a.ps1"`, or Join-Path's of one.
+fn written_path(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Str { parts, .. } | Expr::Bare(parts) => parts
+            .iter()
+            .map(|part| match part {
+                StrPart::Text(text) => Some(text.as_str()),
+                StrPart::Var(v) if v.scope.is_none() && v.name.eq_ignore_ascii_case("psscriptroot") => Some("$PSScriptRoot"),
+                _ => None,
+            })
+            .collect(),
+        Expr::Var(v) if v.scope.is_none() && v.name.eq_ignore_ascii_case("psscriptroot") => Some("$PSScriptRoot".into()),
+        Expr::Paren(value) => {
+            let Value::Chain(chain) = &**value else { return None };
+            let [Element::Command(command)] = chain.first.elements.as_slice() else { return None };
+            let parts: Option<Vec<String>> = command.args.iter().map(|arg| if let Arg::Value(v) = arg { written_path(v) } else { None }).collect();
+            match &command.call {
+                Call::Name(name) if name.eq_ignore_ascii_case("join-path") && chain.rest.is_empty() => Some(parts?.join("/")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parts_read_args(parts: &[StrPart]) -> bool {

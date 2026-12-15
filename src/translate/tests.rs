@@ -24,9 +24,9 @@ fn a_translation_kept_as_a_script_is_marked_as_powershell() {
     let script = powershell("Write-Output 'hi'").unwrap().script();
     assert_eq!(script, format!("{POWERSHELL_MARK}\n{}", t("Write-Output 'hi'")));
     assert!(marks_powershell(&script));
-    let shebang = Translation { text: "#!/usr/bin/env proxsh\necho hi\n".into(), scripts: vec![], lines: vec![] };
+    let shebang = Translation { text: "#!/usr/bin/env proxsh\necho hi\n".into(), scripts: vec![], sourced: vec![], lines: vec![] };
     assert_eq!(shebang.script(), format!("#!/usr/bin/env proxsh\n{POWERSHELL_MARK}\necho hi\n"));
-    let only = Translation { text: "#!/usr/bin/env proxsh".into(), scripts: vec![], lines: vec![] };
+    let only = Translation { text: "#!/usr/bin/env proxsh".into(), scripts: vec![], sourced: vec![], lines: vec![] };
     assert_eq!(only.script(), format!("#!/usr/bin/env proxsh\n{POWERSHELL_MARK}\n"));
     assert!(marks_powershell("\u{feff}# PROXSH: PowerShell  \r\necho hi"));
     assert!(marks_powershell("#!/bin/proxsh\n# proxsh: powershell"));
@@ -104,7 +104,7 @@ fn functions_and_parameters() {
         t("function Greet([string]$Name = 'you', [switch]$Loud) { if ($Loud) { $Name.ToUpper() } else { \"Hello, $Name\" } }\nGreet -Name Ann -Loud"),
         "fn Greet(name = \"you\", --loud) {\n    let name = (str $name)\n    if $loud {\n        ((dotnet-target --method ToUpper $name) | upper)\n    } else {\n        \"Hello, $name\"\n    }\n}\nGreet --name Ann --loud\n"
     );
-    assert_eq!(t("[CmdletBinding()]\nparam([int]$Port = 8109, [switch]$Network)\n$Port"), "params(port = 8109, --network)\nlet port = (int --of int32 $port)\n$port\n");
+    assert_eq!(t("[CmdletBinding()]\nparam([int]$Port = 8109, [switch]$Network)\n$Port"), "params(port = 8109, --network; port)\nlet port = (int --of int32 $port)\n$port\n");
 }
 
 #[test]
@@ -236,7 +236,7 @@ pub(super) fn ran_ps1(source: &str) -> (String, String) {
     run_on("linux", source)
 }
 
-fn run_on(os: &'static str, source: &str) -> (String, String) {
+pub(super) fn run_on(os: &'static str, source: &str) -> (String, String) {
     let dir = temp_dir("translated");
     std::fs::write(dir.join("script.ps1"), source).unwrap();
     let out_dir = dir.clone();

@@ -118,6 +118,25 @@ impl Parser {
         Err(self.lex.error_at(self.lex.pos(), message))
     }
 
+    /// A name a script gives a variable: not one the shell reads as its own, which would be read in its place
+    /// (2026-12-15: a parameter named `env` read as the whole environment, with its tokens).
+    fn own_name(&self, name: &str) -> R<()> {
+        match name {
+            "env" => self.error("can't name a variable 'env': $env is the environment (export NAME=value sets a variable in it)"),
+            "os" | "pid" | "arch" | "scriptpath" | "scriptdir" => self.error(format!("can't name a variable '{name}': ${name} is the shell's own")),
+            _ => Ok(()),
+        }
+    }
+
+    /// The environment written into text needs the name of one of its variables: all of it there would put every token
+    /// it holds in a log or a request.
+    fn one_of_env(&self, var: &VarRef) -> R<()> {
+        if var.name == "env" && var.path.is_empty() {
+            return self.error("needs a variable's name after $env in text: $env.NAME, or ${env.NAME}");
+        }
+        Ok(())
+    }
+
     fn expect(&mut self, kind: TokenKind, what: &str) -> R<()> {
         if self.eat(Mode::Structure, kind)? { Ok(()) } else { self.error(format!("needs {what}")) }
     }
@@ -277,6 +296,7 @@ impl Parser {
             "else" => return self.error("has 'else' without an 'if' before it"),
             "for" => {
                 let var = self.ident()?;
+                self.own_name(&var)?;
                 self.skip_space()?;
                 if !self.eat(Mode::Infix, TokenKind::Op(BinOp::In))? {
                     // (At `in` with no space after it, say so after it: at the end of the text more may follow)
@@ -338,7 +358,7 @@ impl Parser {
                 };
                 self.bump(&token);
                 self.skip_space()?;
-                let params = if self.eat(Mode::Structure, TokenKind::LParen)? { self.params()? } else { Vec::new() };
+                let params = if self.eat(Mode::Structure, TokenKind::LParen)? { self.params()? } else { Params::default() };
                 StmtKind::Fn(Rc::new(FnDef { name, params, body: self.braced()? }))
             }
             "params" => {
@@ -347,6 +367,7 @@ impl Parser {
             }
             "let" | "global" | "script" => {
                 let name = self.ident()?;
+                self.own_name(&name)?;
                 let path = if keyword == "let" { self.accessors()? } else { Vec::new() };
                 self.skip_space()?;
                 let token = self.peek(Mode::Assign)?;
@@ -392,6 +413,7 @@ impl Parser {
                     let name = match token.kind.clone() {
                         TokenKind::Ident(name) => {
                             self.bump(&token);
+                            self.own_name(&name)?;
                             name
                         }
                         _ => "error".into(),
@@ -426,13 +448,19 @@ impl Parser {
         if self.at_end_of_statement()? { Ok(None) } else { self.chain().map(Some) }
     }
 
-    /// `name, name = default, --switch)`, the `(` already read.
-    fn params(&mut self) -> R<Vec<Param>> {
-        let mut params = Vec::new();
+    /// `name, name|alias = default, --switch; filled, by, place)`, the `(` already read.
+    fn params(&mut self) -> R<Params> {
+        let mut params: Vec<Param> = Vec::new();
         loop {
             self.skip_space_and_lines()?;
             if self.eat(Mode::Structure, TokenKind::RParen)? {
-                return Ok(params);
+                for (place, param) in params.iter_mut().filter(|p| !p.switch && !p.rest).enumerate() {
+                    param.place = Some(place);
+                }
+                return Ok(Params { list: params, strict: false });
+            }
+            if self.eat(Mode::Structure, TokenKind::Semi)? {
+                return self.places(params);
             }
             let switch = self.eat(Mode::Param, TokenKind::DashDash)?;
             let rest = !switch && self.eat(Mode::Param, TokenKind::Dots)?;
@@ -441,6 +469,16 @@ impl Parser {
                 return self.error("needs a parameter's name");
             };
             self.bump(&token);
+            self.own_name(&name)?;
+            let mut aliases = Vec::new();
+            while self.eat(Mode::Structure, TokenKind::Pipe)? {
+                let token = self.peek(Mode::DashedName)?;
+                let TokenKind::Name(alias) = token.kind.clone() else {
+                    return self.error("needs the parameter's other name after '|'");
+                };
+                self.bump(&token);
+                aliases.push(alias);
+            }
             self.skip_space()?;
             let default = if self.eat(Mode::Structure, TokenKind::Equals)? {
                 self.skip_space()?;
@@ -448,13 +486,41 @@ impl Parser {
             } else {
                 None
             };
-            params.push(Param { name, switch, rest, default });
+            params.push(Param { name, aliases, place: None, switch, rest, default });
+            self.skip_space_and_lines()?;
+            let token = self.peek(Mode::Structure)?;
+            match token.kind {
+                TokenKind::Comma => self.bump(&token),
+                TokenKind::RParen | TokenKind::Semi => {}
+                _ => return self.error("needs ',' or ')' after a parameter"),
+            }
+        }
+    }
+
+    /// `; names)` after the parameters, the `;` already read: the ones filled by place, in that order.
+    fn places(&mut self, mut params: Vec<Param>) -> R<Params> {
+        let mut place = 0;
+        loop {
+            self.skip_space_and_lines()?;
+            if self.eat(Mode::Structure, TokenKind::RParen)? {
+                return Ok(Params { list: params, strict: true });
+            }
+            let token = self.peek(Mode::DashedName)?;
+            let TokenKind::Name(name) = token.kind.clone() else {
+                return self.error("needs the name of a parameter filled by place");
+            };
+            let Some(param) = params.iter_mut().find(|p| p.name == name && !p.switch && !p.rest && p.place.is_none()) else {
+                return self.error(format!("has no parameter '{name}' to fill by place"));
+            };
+            param.place = Some(place);
+            place += 1;
+            self.bump(&token);
             self.skip_space_and_lines()?;
             let token = self.peek(Mode::Structure)?;
             match token.kind {
                 TokenKind::Comma => self.bump(&token),
                 TokenKind::RParen => {}
-                _ => return self.error("needs ',' or ')' after a parameter"),
+                _ => return self.error("needs ',' or ')' after a parameter filled by place"),
             }
         }
     }
@@ -633,6 +699,13 @@ impl Parser {
                 _ => break,
             }
         }
+        if parts.len() > 1 {
+            for part in &parts {
+                if let WordPart::Var(var) = part {
+                    self.one_of_env(var)?;
+                }
+            }
+        }
         Ok(if parts.is_empty() { None } else { Some(Word { parts }) })
     }
 
@@ -752,7 +825,10 @@ impl Parser {
                         parts.push(StrPart::Text(std::mem::take(&mut text)));
                     }
                     parts.push(match self.dollar(token, false)? {
-                        WordPart::Var(var) => StrPart::Var(var),
+                        WordPart::Var(var) => {
+                            self.one_of_env(&var)?;
+                            StrPart::Var(var)
+                        }
                         WordPart::Expr(Expr::Sub(block)) => StrPart::Sub(block),
                         _ => unreachable!("dollar gives a variable or a sub-expression"),
                     });
@@ -766,7 +842,7 @@ impl Parser {
     }
 
     /// `$name`, `${name.field}`, `$(...)`, `$?`, `$1`, at its token. In a command's words a variable takes `.field`
-    /// and `[i]` after it; in quoted text only `${...}` does.
+    /// and `[i]` after it; in quoted text only `${...}` does, and `$env` its `.NAME`.
     fn dollar(&mut self, token: Token, accessors: bool) -> R<WordPart> {
         self.bump(&token);
         match token.kind {
@@ -779,7 +855,14 @@ impl Parser {
             }
             TokenKind::SpecialVar(name) => Ok(WordPart::Var(VarRef { name, path: vec![] })),
             TokenKind::Var(name) => {
-                let path = if accessors { self.accessors()? } else { Vec::new() };
+                let mut path = if accessors { self.accessors()? } else { Vec::new() };
+                if !accessors && name == "env" {
+                    let token = self.peek(Mode::Accessor)?;
+                    if let TokenKind::Field(field) = token.kind.clone() {
+                        self.bump(&token);
+                        path.push(Accessor::Field(field));
+                    }
+                }
                 Ok(WordPart::Var(VarRef { name, path }))
             }
             _ => unreachable!("dollar is given a variable's token"),

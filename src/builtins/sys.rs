@@ -112,6 +112,7 @@ pub fn source(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
         let bare = call.bare.into_iter().skip(1).collect();
         return shell.dot_source(&value.to_text(), &path, args, bare, call.input, out);
     }
+    let args = crate::shell::plain_words(args, Vec::new()).0;
     shell.source_file(&path, args.into_iter().flat_map(Value::into_items).collect(), out)
 }
 
@@ -162,22 +163,36 @@ pub fn sleep(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
 /// `splat value`: a map's entries as `-name value` words (true as `-name` alone, false left out), or a list's items,
 /// as PowerShell's `@name` gives a command its arguments: given to a command, each is an argument of its own.
 pub fn splat(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
+    use crate::value::Given;
+    let powershell = crate::value::powershell_text();
+    // (The names the $args here was given: what a script makes of it, such as `$args | where`, still has them, as
+    // PowerShell's marked strings do)
+    let names_of = |value: &Value| match value {
+        Value::List(items) => items.borrow().names.clone(),
+        _ => None,
+    };
+    let here = if powershell { names_of(&shell.get_var("args")) } else { None };
     let mut words = Vec::new();
     for value in call.args {
         match value {
-            Value::Map(map) => {
-                for (key, value) in crate::value::owned(map).0 {
-                    match value {
-                        Value::Bool(true) => words.push(Value::Str(format!("-{key}"))),
-                        Value::Bool(false) => {}
-                        other => {
-                            words.push(Value::Str(format!("-{key}")));
-                            words.push(other);
+            Value::Map(map) if powershell => words.extend(crate::value::owned(map).0.into_iter().map(|(key, value)| Given::Pair(key, value).value())),
+            Value::Map(map) => words.extend(crate::value::owned(map).0.into_iter().flat_map(|(key, value)| Given::Pair(key, value).words()).map(|(word, _)| word)),
+            other if !powershell => words.extend(other.into_items()),
+            other => {
+                let own = names_of(&other);
+                // (In PowerShell only what was written as a parameter's name is one: '-c' in an array is a value)
+                let is_name = |text: &str| [&own, &here].into_iter().flatten().any(|names| names.iter().any(|n| n == text));
+                let mut items = other.into_items().into_iter();
+                while let Some(item) = items.next() {
+                    words.push(match item {
+                        Value::Str(text) if is_name(&text) => {
+                            let value = if text.ends_with(':') { items.next() } else { None };
+                            Given::Word(text, value).value()
                         }
-                    }
+                        other => other,
+                    });
                 }
             }
-            other => words.extend(other.into_items()),
         }
     }
     // (Kept as a splat, so a command given it takes its words as arguments of their own)

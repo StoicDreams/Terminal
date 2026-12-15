@@ -67,7 +67,7 @@ pub fn mock(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
 pub fn mocked_program(shell: &Shell, name: &str) -> Option<Rc<FnDef>> {
     let runner = shell.pester.as_deref()?;
     runner.mocks.iter().any(|m| m.command.eq_ignore_ascii_case(name)).then(|| {
-        Rc::new(FnDef { name: name.to_string(), params: Vec::new(), body: Rc::new(Block { stmts: Vec::new(), source: String::new() }) })
+        Rc::new(FnDef { name: name.to_string(), params: Default::default(), body: Rc::new(Block { stmts: Vec::new(), source: String::new() }) })
     })
 }
 
@@ -80,7 +80,7 @@ pub fn run_mock(shell: &mut Shell, def: &FnDef, out: &mut Out) -> Option<Res<()>
     if mocks.is_empty() {
         return None;
     }
-    let mut params: Vec<(String, Value)> = def.params.iter().map(|p| (p.name.clone(), shell.get_var(&p.name))).collect();
+    let mut params: Vec<(String, Value)> = def.params.iter().map(|p| (p.name.clone(), shell.get_var(&p.variable()))).collect();
     if def.params.is_empty() {
         params.push(("args".to_string(), shell.get_var("args")));
     }

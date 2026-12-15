@@ -228,7 +228,8 @@ fn what_is_read_but_not_translated_fails_where_it_is_reached() {
     assert_eq!(out, "before\n");
     assert!(err.contains("more than one catch block isn't translated"), "{err}");
     let (out, err) = ran_ps1("if ($false) { [System.String].Name }\n'ran'");
-    assert_eq!((out.as_str(), err.as_str()), ("ran\n", ""));
+    assert_eq!(out, "ran\n");
+    assert!(err.contains("line 1: the type [System.String] as a value isn't translated\nproxsh: pwsh isn't available") && !err.contains("Error"), "{err}");
 }
 
 /// A PowerShell script that can't be run exits as `pwsh -File` does: 64 when there's no such file, 1 when it can't
@@ -570,17 +571,446 @@ fn arguments_no_parameter_takes_stay_in_order_for_args_and_the_rest() {
     );
 }
 
-/// `-name:value` reaches a program in one piece, written to it as pwsh gives it (a list variable once for each item,
-/// null not at all) or passed on by a function with @args, where pwsh's loses the name: `Invoke-Dotnet run -m:2` must
-/// work without quotes, as it does in pwsh, and `publish -m:2` with it (2026-12-14: dotnet was given `-m:` and `2`).
+/// `-name:value` written to a program reaches it in one piece, a list variable once for each item and null not at all;
+/// `-name: value` is two.
 #[test]
 fn a_name_and_value_joined_by_a_colon_reach_a_program_as_one() {
     ran_as_pwsh(
-        "$n = 3\n$l = 1, 2\ngit -m:2 -a:$n -b:$l -c:1,2 -p:X=1,2 -v:$null -s:$true\ngit '-q:' 4",
-        "git -m:2 -a:3 -b:1 -b:2 -c:1,2 -p:X=1,2 -s:True\ngit -q: 4\n",
+        "$n = 3\n$l = 1, 2\ngit -m:2 -a:$n -b:$l -c:1,2 -p:X=1,2 -v:$null -s:$true\ngit '-q:' 4\ngit -k: 5\n$exe = 'git'; & $exe -m:2 -b:$l -v:$null -s:$true",
+        "git -m:2 -a:3 -b:1 -b:2 -c:1,2 -p:X=1,2 -s:True\ngit -q: 4\ngit -k: 5\ngit -m:2 -b:1 -b:2 -s:True\n",
     );
+}
+
+/// A function passes its arguments to a program with @args as pwsh does, which loses the name of a bare `-m:2`: a
+/// script that only works with it kept works in Proxy Terminal and not in PowerShell (2026-12-15, undoing
+/// 2026-12-14's). Written in quotes, or passed on as $args, it's kept.
+#[test]
+fn a_function_passes_its_arguments_to_a_program_as_pwsh_does() {
     ran_as_pwsh(
-        "function Invoke-Git { git @args; $exe = 'git'; & $exe @args; $all = @('x') + $args; git @all }\nInvoke-Git publish -c Release -m:2 -s:$true '-k:5' --no-build",
-        "git publish -c Release -m:2 -s:True -k:5 --no-build\ngit publish -c Release -m:2 -s:True -k:5 --no-build\ngit x publish -c Release -m:2 -s:True -k:5 --no-build\n",
+        concat!(
+            "function A { git @args }\nfunction B { git $args }\nfunction C { $all = @('x') + $args; git @all }\nfunction D { A @args }\n",
+            "function E { param([Parameter(ValueFromRemainingArguments)]$rest) git @rest }\n",
+            "foreach ($f in 'A', 'B', 'C', 'D', 'E') { & $f run -m:2 b; & $f '-m:2' -c Release '-k:' 1; & $f -s:$true -n:$null -l:(1, 2) z }\n",
+            "A -m:2 -c:$null\n",
+            "$q = @('-m:', '2'); git @q\n",
+            "$l = 1, (2, 3), $null, 4; git $l",
+        ),
+        concat!(
+            "git run 2 b\ngit -m:2 -c Release -k: 1\ngit True 1 2 z\n",
+            "git run -m: 2 b\ngit -m:2 -c Release -k: 1\ngit -s: True -n: -l: 1 2 z\n",
+            "git x run 2 b\ngit x -m:2 -c Release -k: 1\ngit x True 1 2 z\n",
+            "git run 2 b\ngit -m:2 -c Release -k: 1\ngit True 1 2 z\n",
+            "git run -m: 2 b\ngit -m:2 -c Release -k: 1\ngit -s: True -n: -l: 1 2 z\n",
+            "git 2\ngit -m: 2\ngit 1 2 3 4\n",
+        ),
     );
+}
+
+/// 2026-12-15: a hashtable given with @name had its true values given as a name alone, so the next one was taken for
+/// it, and its false ones left out; and '-c' in quotes or an array named a parameter, which only $args' names do.
+#[test]
+fn what_is_splatted_is_bound_as_pwsh_binds_it() {
+    ran_as_pwsh(
+        concat!(
+            "function T { param($Name, $c, [switch]$Q) \"name=$Name c=$c q=$Q bound=$($PSBoundParameters.Keys -join ',') args=$($args -join '|')\" }\n",
+            "$h = @{ c = $true }; T @h 5\n",
+            "$h = [ordered]@{ Q = $false; c = $false; zed = 3 }; T @h\n",
+            "$a = '-c', '5', 'x'; T @a\n",
+            "function W { T @args }\n",
+            "W '-c' 5 x\nW -c 5 x\nW -Q:$false n\nW -c:5 -z:3 k\n",
+            "function P { $x = $args | Where-Object { $_ }; T @x; $y = @($args[0], $args[1]); T @y }\nP -c 5 x\n",
+            "$h = [ordered]@{ a = 1; b = $true; c = $false; d = 'x y'; e = 1, 2; f = $null }; git @h\n",
+            "$s = { param($c, [switch]$q) \"c=$c q=$q a=$($args -join '|')\" }; & $s -c 1 -y:2\n",
+        ),
+        concat!(
+            "name=5 c=True q=False bound=c,Name args=\n",
+            "name= c=False q=False bound=Q,c args=-zed:|3\n",
+            "name=-c c=5 q=False bound=Name,c args=x\n",
+            "name=-c c=5 q=False bound=Name,c args=x\n",
+            "name=x c=5 q=False bound=c,Name args=\n",
+            "name=False c=n q=True bound=Q,Name,c args=\n",
+            "name=k c=5 q=False bound=c,Name args=-z:|3\n",
+            "name=x c=5 q=False bound=c,Name args=\nname= c=5 q=False bound=c args=\n",
+            "git -a:1 -b:True -c:False -d:x y -e:1 -e:2\n",
+            "c=1 q=False a=-y:|2\n",
+        ),
+    );
+}
+
+/// 2026-12-15: $PSBoundParameters left out the parameters every [CmdletBinding()] function has, so a script reading
+/// its ['Debug'] never saw -Debug; they couldn't be shortened, and a parameter given twice kept the last.
+#[test]
+fn the_parameters_every_advanced_function_has_are_bound() {
+    ran_as_pwsh(
+        concat!(
+            "function A { [CmdletBinding()] param($x, [switch]$S) \"$($PSBoundParameters.Keys -join ',')|$($PSBoundParameters['Debug'])|$($PSBoundParameters['ErrorAction'])\" }\n",
+            "A -Debug\nA 1 -vb\nA -ErrorAction Stop 2 -S\nA -Debug:$false\nA -deb -errora Stop\n",
+            "function B { [CmdletBinding()] param($x, [switch]$S) A @PSBoundParameters }\nB -Debug 3 -S\n",
+            "foreach ($b in { A -e x }, { A -x 1 -x 2 }, { A -x }) { try { & $b } catch { \"$_\" } }\n",
+        ),
+        concat!(
+            "Debug|True|\nVerbose,x||\nErrorAction,S,x||Stop\nDebug|False|\nDebug,ErrorAction|True|Stop\nDebug,S,x|True|\n",
+            "Parameter cannot be processed because the parameter name 'e' is ambiguous. Possible matches include: -ErrorAction -ErrorVariable.\n",
+            "Cannot bind parameter because parameter 'x' is specified more than once. To provide multiple values to parameters that can accept multiple values, use the array syntax. For example, \"-parameter value1,value2,value3\".\n",
+            "Missing an argument for parameter 'x'. Specify a parameter of type 'System.Object' and try again.\n",
+        ),
+    );
+}
+
+/// 2026-12-15: a parameter named as one of Proxy Terminal's own variables (`$Env`, `$OS`) wasn't given its value when
+/// a script, a block or a splatted map named it, and `@PSBoundParameters` passed on nothing.
+#[test]
+fn parameters_given_are_bound_and_passed_on_by_the_names_the_script_wrote() {
+    ran_as_pwsh(
+        concat!(
+            "function F { param($Env, [Parameter(Mandatory)]$Arch) \"F $Env $Arch $($PSBoundParameters.Keys -join ',') $($PSBoundParameters.ContainsKey('Env')) $($PSBoundParameters['Env'])\" }\n",
+            "F -Env dev -Arch x\n",
+            "F -Arch:y -Env:z\n",
+            "$h = @{ Env = 'sp' }\n",
+            "F -Arch q @h\n",
+            "function G { param($Env, $Arch) F @PSBoundParameters }\n",
+            "G -Env e2 -Arch a2\n",
+            "$b = { param($Os) \"b $Os\" }\n",
+            "& $b -Os mac\n",
+            "function Inner { param($Name, [switch]$DryRun, $Other) \"inner $Name $DryRun [$Other]\" }\n",
+            "function Outer { param($Other, $Name, [switch]$DryRun) $PSBoundParameters.Keys -join ','; [void]$PSBoundParameters.Remove('Name'); $PSBoundParameters['Other'] = 'set'; Inner @PSBoundParameters }\n",
+            "Outer -DryRun -Name N 5\n",
+            "function P { param([Parameter(ValueFromPipeline)]$Item, $Tag) process { \"$Item $Tag $($PSBoundParameters.Keys -join ',')\" } }\n",
+            "1, 2 | P -Tag t",
+        ),
+        concat!(
+            "F dev x Env,Arch True dev\n",
+            "F z y Arch,Env True z\n",
+            "F sp q Arch,Env True sp\n",
+            "F e2 a2 Env,Arch True e2\n",
+            "b mac\n",
+            "DryRun,Name,Other\n",
+            "inner  True [set]\n",
+            "1 t Tag,Item\n",
+            "2 t Tag,Item\n",
+        ),
+    );
+    let dir = temp_dir("translated");
+    std::fs::write(dir.join("s.ps1"), "param($Env = 'none')\n\"env is $Env\"\n").unwrap();
+    let (out, err, _) = crate::testing::run(&dir, "./s.ps1 -Env prod; ./s.ps1");
+    assert_eq!((out.as_str(), err.as_str()), ("env is prod\nenv is none\n", ""));
+}
+
+/// 2026-12-15: a Position was ignored (`param([Parameter(Position = 0, ValueFromRemainingArguments)]$Targets, $Environment)`
+/// gave the first argument to $Environment), an argument no parameter takes was dropped, and an [Alias()] or the start
+/// of a name was a value. (pwsh 7.7's output)
+#[test]
+fn arguments_are_bound_by_position_name_and_alias_as_powershell_binds_them() {
+    ran_as_pwsh(
+        concat!(
+            "function T($label, [scriptblock]$b) { try { \"$label => $(& $b)\" } catch { \"$label !! $($_.Exception.Message)\" } }\n",
+            "function A { [CmdletBinding()] param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Targets, [string]$Environment = 'test') \"T=$($Targets -join '|') E=$Environment\" }\n",
+            "T a1 { A index admin }\n",
+            "T a2 { A index -Environment x admin }\n",
+            "T a3 { A }\n",
+            "function B { param([Parameter(Position = 1)]$One, [Parameter(Position = 0)]$Two, $Three = \"$One-d\") \"1=$One 2=$Two 3=$Three\" }\n",
+            "T b1 { B x y }\n",
+            "T b2 { B x y z }\n",
+            "T b3 { B x -Three q }\n",
+            "function C { [CmdletBinding(PositionalBinding = $false)] param($X, $Y) \"x=$X y=$Y\" }\n",
+            "T c1 { C 1 }\n",
+            "T c2 { C -X 1 -Y 2 }\n",
+            "function D { [CmdletBinding(PositionalBinding = $false)] param([Parameter(Position=0)]$X, $Y) \"x=$X y=$Y\" }\n",
+            "T d1 { D 1 }\n",
+            "T d2 { D 1 2 }\n",
+            "function E { [CmdletBinding()] param($X, [switch]$S, $Y) \"x=$X y=$Y s=$S\" }\n",
+            "T e1 { E 1 2 }\n",
+            "T e2 { E 1 2 3 }\n",
+            "T e3 { E 1 -Nope 3 }\n",
+            "function F { param([Parameter(Position=0, ValueFromRemainingArguments)]$R, [Parameter(Position=1)]$P) \"r=$($R -join '|') p=$P\" }\n",
+            "T f1 { F a b c }\n",
+            "function F2 { param([Parameter(Position=1, ValueFromRemainingArguments)]$R, [Parameter(Position=0)]$P) \"r=$($R -join '|') p=$P\" }\n",
+            "T f2 { F2 a b c }\n",
+            "function G { param([switch]$S = $true, [Parameter()]$Z) \"s=$S z=$Z\" }\n",
+            "T g1 { G 1 }\n",
+            "T g2 { G -S:$false 1 }\n",
+            "function HX { param([ValidateSet('a','b')]$X, $Y) \"x=$X y=$Y $($args.Count)\" }\n",
+            "T h1 { HX a 2 3 }\n",
+            "function I($X, $Y) { \"x=$X y=$Y $($args -join '|')\" }\n",
+            "T i1 { I 1 2 3 -q 4 }\n",
+            "function J { param([Parameter(Position=0)][string]$P, [string]$Q = 'dq') \"p=$P q=$Q\" }\n",
+            "T j1 { J one two }\n",
+            "function K { param([Parameter(Mandatory, Position=0)][string]$P, [string]$Q) \"p=$P q=$Q\" }\n",
+            "function L { param([Parameter(Mandatory)][AllowEmptyString()][string]$P, [Parameter(Mandatory)][string[]]$Q) \"p=$P q=$Q\" }\n",
+            "function AA { param([Alias('e', 'envname')][string]$Environment = 'd', [switch]$Network, [Alias('f')][switch]$Force) \"E=$Environment N=$Network F=$Force A=$($args -join '|')\" }\n",
+            "T a1 { AA -e x -f }\n",
+            "T a2 { AA -EnvName y -Net }\n",
+            "T a3 { AA -Env z }\n",
+            "T a4 { AA -N -Fo }\n",
+            "function AB { param($Path, $Pattern) \"P=$Path T=$Pattern A=$($args -join '|')\" }\n",
+            "T b3 { AB -Path x -Patt y }\n",
+            "function AC { [CmdletBinding()] param($Name, $X) \"N=$Name X=$X\" }\n",
+            "T c1 { AC -Verbose -Name q -ErrorAction Stop }\n",
+            "T c2 { AC n -ea SilentlyContinue -WarningAction Ignore -InformationVariable iv }\n",
+            "T c3 { AC -WhatIf }\n",
+            "T c4 { $h = @{ Name = 's'; X = 3 }; AC @h }\n",
+            "T c5 { $h = @{ Nme = 's' }; AC @h }\n",
+            "T c6 { AC a -5 }\n",
+            "T c7 { AC a '-b' }\n",
+            "T c8 { $v = '-X'; AC $v 2 }\n",
+            "T c11 { AC -Name: z }\n",
+            "T c12 { AC one -Bogus }\n",
+            "T c13 { AC a b -Bogus:3 }\n",
+            "T c14 { AC --Name b }\n",
+            "T c15 { AC a b $null }\n",
+            "T c16 { AC -Verbose:$false -Name q }\n",
+            "function AD { [CmdletBinding(SupportsShouldProcess)] param($Name) \"N=$Name W=$WhatIfPreference\" }\n",
+            "$sb = { [CmdletBinding()] param($A) \"A=$A\" }\n",
+            "T s1 { & $sb 1 }\n",
+            "T s2 { & $sb 1 2 }\n",
+            "function PF { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$I, [Parameter(Position=0)]$T) process { \"$I/$T\" } }\n",
+            "T p1 { 1, 2 | PF t }\n",
+            "function PN { param([Parameter(Mandatory)]$M, $O) \"M=$M O=$O\" }\n",
+            "T n1 { PN 1 2 }\n",
+            "T n2 { PN -O 2 }\n",
+            "T n3 { PN 1 2 3 }\n",
+        ),
+        concat!(
+            "a1 => T=index|admin E=test\n",
+            "a2 => T=index|admin E=x\n",
+            "a3 => T= E=test\n",
+            "b1 => 1=y 2=x 3=y-d\n",
+            "b2 !! A positional parameter cannot be found that accepts argument 'z'.\n",
+            "b3 => 1= 2=x 3=q\n",
+            "c1 !! A positional parameter cannot be found that accepts argument '1'.\n",
+            "c2 => x=1 y=2\n",
+            "d1 => x=1 y=\n",
+            "d2 !! A positional parameter cannot be found that accepts argument '2'.\n",
+            "e1 => x=1 y=2 s=False\n",
+            "e2 !! A positional parameter cannot be found that accepts argument '3'.\n",
+            "e3 !! A parameter cannot be found that matches parameter name 'Nope'.\n",
+            "f1 => r=b|c p=a\n",
+            "f2 => r=b|c p=a\n",
+            "g1 => s=True z=1\n",
+            "g2 => s=False z=1\n",
+            "h1 => x=a y=2 1\n",
+            "i1 => x=1 y=2 3|-q|4\n",
+            "j1 !! A positional parameter cannot be found that accepts argument 'two'.\n",
+            "a1 => E=x N=False F=True A=\n",
+            "a2 => E=y N=True F=False A=\n",
+            "a3 => E=z N=False F=False A=\n",
+            "a4 => E=d N=True F=True A=\n",
+            "b3 => P=x T=y A=\n",
+            "c1 => N=q X=\n",
+            "c2 => N=n X=\n",
+            "c3 !! A parameter cannot be found that matches parameter name 'WhatIf'.\n",
+            "c4 => N=s X=3\n",
+            "c5 !! A parameter cannot be found that matches parameter name 'Nme'.\n",
+            "c6 => N=a X=-5\n",
+            "c7 => N=a X=-b\n",
+            "c8 => N=-X X=2\n",
+            "c11 => N=z X=\n",
+            "c12 !! A parameter cannot be found that matches parameter name 'Bogus'.\n",
+            "c13 !! A parameter cannot be found that matches parameter name 'Bogus'.\n",
+            "c14 => N=--Name X=b\n",
+            "c15 !! A positional parameter cannot be found that accepts argument '$null'.\n",
+            "c16 => N=q X=\n",
+            "s1 => A=1\n",
+            "s2 !! A positional parameter cannot be found that accepts argument '2'.\n",
+            "p1 => 1/t 2/t\n",
+            "n1 => M=1 O=2\n",
+            "n2 !! Cannot process command because of one or more missing mandatory parameters: M.\n",
+            "n3 !! A positional parameter cannot be found that accepts argument '3'.\n",
+        ),
+    );
+}
+
+/// 2026-12-15: [ValidateSet()] and the other checks were ignored, so `-Environment bogus` ran the script. (pwsh 7.7's
+/// output)
+#[test]
+fn a_parameters_checks_refuse_what_powershell_refuses() {
+    ran_as_pwsh(
+        concat!(
+            "function T($label, [scriptblock]$b) { try { \"$label => $(& $b)\" } catch { \"$label !! $($_.Exception.Message)\" } }\n",
+            "function S { param([ValidateSet('Development','test','prod')][string]$Environment = 'dflt', [ValidateSet('x','y', IgnoreCase = $false)]$C) \"E=$Environment C=$C\" }\n",
+            "T s1 { S -Environment bogus }\n",
+            "T s2 { S -Environment TEST }\n",
+            "T s3 { S }\n",
+            "T s4 { S -C X }\n",
+            "T s5 { S -C x }\n",
+            "T s6 { S -Environment '' }\n",
+            "function SA { param([ValidateSet('a','b')][string[]]$L) \"L=$($L -join '|')\" }\n",
+            "T sa1 { SA a, b }\n",
+            "T sa2 { SA a, z }\n",
+            "T sa3 { SA @() }\n",
+            "T sa4 { SA $null }\n",
+            "function SN { param([ValidateSet(2160, 1440)][int]$N = 2160) \"N=$N\" }\n",
+            "T sn1 { SN 1440 }\n",
+            "T sn2 { SN 7 }\n",
+            "function SE { param([ValidateSet('a','b', ErrorMessage = 'bad {0} of {1}')]$N) \"N=$N\" }\n",
+            "T se1 { SE q }\n",
+            "function RG { param([ValidateRange(1, 100)][int]$N = 500, [ValidateRange('Positive')]$P, [ValidateRange(0.5, 2)][double]$D) \"N=$N P=$P D=$D\" }\n",
+            "T r1 { RG 0 }\n",
+            "T r2 { RG 101 }\n",
+            "T r3 { RG 100 }\n",
+            "T r4 { RG -P 0 }\n",
+            "T r5 { RG -D 3 }\n",
+            "T r6 { RG }\n",
+            "function P { param([ValidatePattern('^[a-z]{2}[^\\]]$')]$S, [ValidatePattern('^A', Options = 'None')]$O) \"S=$S O=$O\" }\n",
+            "T p1 { P AB1 }\n",
+            "T p2 { P abcd }\n",
+            "T p3 { P -O ab }\n",
+            "function SC { param([ValidateScript({ $_ -gt 3 })]$N, [ValidateScript({ if ($_ -eq 'x') { throw 'not x' }; $true })]$M, [ValidateScript({ $_ -eq 1 }, ErrorMessage = 'need one, not {0}')]$Q) \"N=$N M=$M Q=$Q\" }\n",
+            "T sc1 { SC 4 }\n",
+            "T sc2 { SC 2 }\n",
+            "T sc3 { SC -M x }\n",
+            "T sc4 { SC -Q 2 }\n",
+            "function LN { param([ValidateLength(2, 4)][string]$S, [ValidateCount(1, 2)][int[]]$C) \"S=$S C=$C\" }\n",
+            "T ln1 { LN a }\n",
+            "T ln2 { LN abcde }\n",
+            "T ln3 { LN abc }\n",
+            "T ln4 { LN -C 1, 2, 3 }\n",
+            "T ln5 { LN -C @() }\n",
+            "function NN { param([ValidateNotNullOrEmpty()]$S, [ValidateNotNull()]$N, [ValidateNotNullOrWhiteSpace()]$W) \"S=$S N=$N W=$W\" }\n",
+            "T nn1 { NN '' }\n",
+            "T nn2 { NN $null }\n",
+            "T nn3 { NN -N $null }\n",
+            "T nn4 { NN -W ' ' }\n",
+            "T nn5 { NN a b c }\n",
+            "T nn6 { NN @() }\n",
+            "T nn7 { NN @('a', '') }\n",
+            "function MA { param([Parameter(Mandatory)]$P) \"p=[$P]\" }\n",
+            "T m1 { MA '' }\n",
+            "T m2 { MA $null }\n",
+            "T m3 { MA @() }\n",
+            "function MB { param([Parameter(Mandatory)][object[]]$P) \"p=[$P]\" }\n",
+            "T m4 { MB @() }\n",
+            "T m5 { MB $null }\n",
+            "T m6 { MB @(1, $null) }\n",
+            "T m7 { MB @('') }\n",
+            "function MC { param([Parameter(Mandatory)][AllowNull()]$P, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Q) \"p=[$P] q=[$Q]\" }\n",
+            "T m8 { MC $null @() }\n",
+            "function MDX { param([Parameter(Mandatory)][int]$P) \"p=[$P]\" }\n",
+            "T m9 { MDX $null }\n",
+            "T m10 { MDX 0 }\n",
+            "function ME { param([Parameter(Mandatory)][string[]]$P) \"p=[$P]\" }\n",
+            "T m11 { ME $null }\n",
+            "T m12 { ME '' }\n",
+            "T m13 { ME @('a', $null) }\n",
+            "function MF { param([Parameter(Mandatory)][hashtable]$P) \"p=[$($P.Count)]\" }\n",
+            "T m14 { MF @{} }\n",
+            "function MG { param([ValidateSet('a','b')]$X, [ValidateRange(1,5)]$Y, [ValidateLength(1,3)]$Z, [ValidatePattern('a')]$W) \"X=$X Y=$Y Z=$Z W=$W\" }\n",
+            "T u1 { MG $null }\n",
+            "T u2 { MG -Y $null }\n",
+            "T u3 { MG -Z $null }\n",
+            "T u4 { MG -W $null }\n",
+            "T u5 { MG -Y 'abc' }\n",
+            "T u6 { MG -Y 2, 9 }\n",
+            "T u7 { MG -Z 12345 }\n",
+            "T u8 { MG -Z ab, abcd }\n",
+            "T u9 { MG -W b, a }\n",
+            "T u10 { MG -X a, q }\n",
+            "function MH { param([ValidateRange('NonNegative')]$A, [ValidateRange('Negative')]$B, [ValidateRange('NonPositive')]$C, [ValidateRange(0, [int]::MaxValue)][int]$D) \"ok $A $B $C $D\" }\n",
+            "T w2 { MH -B 0 }\n",
+            "T w3 { MH -C 1 }\n",
+            "T w5 { MH -D -3 }\n",
+            "function MIX { param([Parameter(ValueFromPipeline)][ValidateSet('a','b')]$X) process { \"X=$X\" } }\n",
+            "T y1 { 'a', 'b' | MIX }\n",
+            "T y2 { MIX c }\n",
+        ),
+        concat!(
+            "s1 !! Cannot validate argument on parameter 'Environment'. The argument \"bogus\" does not belong to the set \"Development,test,prod\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+            "s2 => E=TEST C=\n",
+            "s3 => E=dflt C=\n",
+            "s4 !! Cannot validate argument on parameter 'C'. The argument \"X\" does not belong to the set \"x,y\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+            "s5 => E=dflt C=x\n",
+            "s6 !! Cannot validate argument on parameter 'Environment'. The argument \"\" does not belong to the set \"Development,test,prod\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+            "sa1 => L=a|b\n",
+            "sa2 !! Cannot validate argument on parameter 'L'. The argument \"z\" does not belong to the set \"a,b\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+            "sa3 => L=\n",
+            "sa4 !! Cannot validate argument on parameter 'L'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "sn1 => N=1440\n",
+            "sn2 !! Cannot validate argument on parameter 'N'. The argument \"7\" does not belong to the set \"2160,1440\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+            "se1 !! Cannot validate argument on parameter 'N'. bad q of a,b\n",
+            "r1 !! Cannot validate argument on parameter 'N'. The 0 argument is less than the minimum allowed range of 1. Supply an argument that is greater than or equal to 1 and then try the command again.\n",
+            "r2 !! Cannot validate argument on parameter 'N'. The 101 argument is greater than the maximum allowed range of 100. Supply an argument that is less than or equal to 100 and then try the command again.\n",
+            "r3 => N=100 P= D=0\n",
+            "r4 !! Cannot validate argument on parameter 'P'. The argument \"0\" cannot be validated because its value is not greater than zero.\n",
+            "r5 !! Cannot validate argument on parameter 'D'. The 3 argument is greater than the maximum allowed range of 2. Supply an argument that is less than or equal to 2 and then try the command again.\n",
+            "r6 => N=500 P= D=0\n",
+            "p1 => S=AB1 O=\n",
+            "p2 !! Cannot validate argument on parameter 'S'. The argument \"abcd\" does not match the \"^[a-z]{2}[^\\]]$\" pattern. Supply an argument that matches \"^[a-z]{2}[^\\]]$\" and try the command again.\n",
+            "p3 !! Cannot validate argument on parameter 'O'. The argument \"ab\" does not match the \"^A\" pattern. Supply an argument that matches \"^A\" and try the command again.\n",
+            "sc1 => N=4 M= Q=\n",
+            "sc2 !! Cannot validate argument on parameter 'N'. The \" $_ -gt 3 \" validation script for the argument with value \"2\" did not return a result of True. Determine why the validation script failed, and then try the command again.\n",
+            "sc3 !! Cannot validate argument on parameter 'M'. not x\n",
+            "sc4 !! Cannot validate argument on parameter 'Q'. need one, not 2\n",
+            "ln1 !! Cannot validate argument on parameter 'S'. The character length (1) of the argument is too short. Specify an argument with a length that is greater than or equal to \"2\", and then try the command again.\n",
+            "ln2 !! Cannot validate argument on parameter 'S'. The character length (5) of the argument is too long. Specify an argument with a length that is shorter than or equal to \"4\", and then try the command again.\n",
+            "ln3 => S=abc C=\n",
+            "ln4 !! Cannot validate argument on parameter 'C'. The parameter requires at least 1 value(s) and no more than 2 value(s) - 3 value(s) were provided.\n",
+            "ln5 !! Cannot validate argument on parameter 'C'. The parameter requires at least 1 value(s) and no more than 2 value(s) - 0 value(s) were provided.\n",
+            "nn1 !! Cannot validate argument on parameter 'S'. The argument is null or empty. Provide an argument that is not null or empty, and then try the command again.\n",
+            "nn2 !! Cannot validate argument on parameter 'S'. The argument is null or empty. Provide an argument that is not null or empty, and then try the command again.\n",
+            "nn3 !! Cannot validate argument on parameter 'N'. The argument is null. Provide a valid value for the argument, and then try running the command again.\n",
+            "nn4 !! Cannot validate argument on parameter 'W'. The argument is null, empty, or consists of only white-space characters. Provide an argument that contains non white-space characters, and then try the command again.\n",
+            "nn5 => S=a N=b W=c\n",
+            "nn6 !! Cannot validate argument on parameter 'S'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "nn7 !! Cannot validate argument on parameter 'S'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "m1 => p=[]\n",
+            "m2 !! Cannot bind argument to parameter 'P' because it is null.\n",
+            "m3 => p=[]\n",
+            "m4 !! Cannot bind argument to parameter 'P' because it is an empty array.\n",
+            "m5 !! Cannot bind argument to parameter 'P' because it is null.\n",
+            "m6 !! Cannot bind argument to parameter 'P' because it is null.\n",
+            "m7 => p=[]\n",
+            "m8 => p=[] q=[]\n",
+            "m9 => p=[0]\n",
+            "m10 => p=[0]\n",
+            "m11 !! Cannot bind argument to parameter 'P' because it is null.\n",
+            "m12 !! Cannot bind argument to parameter 'P' because it is an empty string.\n",
+            "m13 !! Cannot bind argument to parameter 'P' because it is null.\n",
+            "m14 => p=[0]\n",
+            "u1 !! Cannot validate argument on parameter 'X'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "u2 !! Cannot validate argument on parameter 'Y'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "u3 !! Cannot validate argument on parameter 'Z'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "u4 !! Cannot validate argument on parameter 'W'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.\n",
+            "u5 !! Cannot validate argument on parameter 'Y'. The argument cannot be validated because its type \"String\" is not the same type (Int32) as the maximum and minimum limits of the parameter. Make sure the argument is of type Int32 and then try the command again.\n",
+            "u6 !! Cannot validate argument on parameter 'Y'. The 9 argument is greater than the maximum allowed range of 5. Supply an argument that is less than or equal to 5 and then try the command again.\n",
+            "u7 !! Cannot validate argument on parameter 'Z'. The ValidateLength attribute cannot be applied to a parameter that is not a string or string[] parameter. Make the parameter a string or string[] parameter.\n",
+            "u8 !! Cannot validate argument on parameter 'Z'. The character length (4) of the argument is too long. Specify an argument with a length that is shorter than or equal to \"3\", and then try the command again.\n",
+            "u9 !! Cannot validate argument on parameter 'W'. The argument \"b\" does not match the \"a\" pattern. Supply an argument that matches \"a\" and try the command again.\n",
+            "u10 !! Cannot validate argument on parameter 'X'. The argument \"q\" does not belong to the set \"a,b\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+            "w2 !! Cannot validate argument on parameter 'B'. The argument \"0\" cannot be validated because its value is not less than zero.\n",
+            "w3 !! Cannot validate argument on parameter 'C'. The argument \"1\" cannot be validated because its value is not less than or equal to zero.\n",
+            "w5 !! Cannot validate argument on parameter 'D'. The -3 argument is less than the minimum allowed range of 0. Supply an argument that is greater than or equal to 0 and then try the command again.\n",
+            "y1 => X=a X=b\n",
+            "y2 !! Cannot validate argument on parameter 'X'. The argument \"c\" does not belong to the set \"a,b\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.\n",
+        ),
+    );
+}
+
+#[test]
+fn a_scripts_checks_stop_it_and_its_names_are_found() {
+    let dir = temp_dir("translated");
+    std::fs::write(
+        dir.join("s.ps1"),
+        "[CmdletBinding()]\nparam([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Targets, [Alias('Env', 'E')][ValidateSet('Development', 'test', 'prod')][string]$Environment = 'test')\n\"$($Targets -join '|') $Environment\"\n",
+    )
+    .unwrap();
+    let (out, err, code) = crate::testing::run(&dir, "./s.ps1 index admin; ./s.ps1 index -Env prod admin; ./s.ps1 -E test; ./s.ps1 x -Environ PROD");
+    assert_eq!((out.as_str(), err.as_str(), code), ("index|admin test\nindex|admin prod\n test\nx PROD\n", "", 0));
+    let (out, err, code) = crate::testing::run(&dir, "./s.ps1 -Environment bogus");
+    assert_eq!((out.as_str(), code), ("", 1));
+    assert!(err.contains("Cannot validate argument on parameter 'Environment'. The argument \"bogus\" does not belong to the set \"Development,test,prod\""), "{err}");
+}
+
+/// 2026-12-15: `kill -TERM` in a script was Proxy Terminal's own kill, which failed at the signal and left the process
+/// running: on Linux and macOS it's the computer's program, as PowerShell has no alias of that name there.
+#[test]
+fn kill_is_the_computers_program_but_on_windows() {
+    assert_eq!(t("kill -TERM -- \"-$id\" 2>&1 | Out-Null"), "^kill -TERM -- \"-$id\" 2>&1 | ignore\n");
+    assert_eq!(t("Stop-Process -Id 5"), "kill 5\n");
+}
+
+/// On Windows PowerShell's `kill` is Stop-Process, so the shell runs its own there.
+#[test]
+fn kill_on_windows_is_stop_process() {
+    let (out, err) = super::tests::run_on("windows", "kill -Id 98 -Force\n'on'");
+    assert!(out.contains("on") && err.contains("98"), "{out}{err}");
 }

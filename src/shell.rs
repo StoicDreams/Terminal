@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::builtins;
 use crate::system::{Input, Output, SharedWriter, Spawn, System};
 use crate::value::{Map, Value, compare, equals, owned};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -84,6 +84,19 @@ impl Term {
         }
     }
 
+    /// Whether colors written to it as output are seen: not when it goes to a file or another program. (A writer's
+    /// owner says whether it takes them, with the config's `color`)
+    fn output_takes_color(&self) -> bool {
+        use std::io::IsTerminal;
+        !matches!(self, Term::Process) || std::io::stdout().is_terminal()
+    }
+
+    /// The same for what's written to it as errors.
+    fn errors_take_color(&self) -> bool {
+        use std::io::IsTerminal;
+        !matches!(self, Term::Process) || std::io::stderr().is_terminal()
+    }
+
     fn write_err(&self, bytes: &[u8]) {
         match self {
             Term::Process => {
@@ -112,7 +125,7 @@ pub struct Config {
     pub stderr: Term,
     /// Whether programs read the process's own input (a terminal), or none
     pub stdin: bool,
-    /// Errors are shown in red
+    /// Errors are shown in red (the process's own only on a terminal: in a file they're plain)
     pub color: bool,
 }
 
@@ -139,12 +152,88 @@ pub struct Options {
     pub stop_on_error: bool,
 }
 
+/// The parameter `-name` or `--name` (or `-name:value`) names: by its name in any case, its dashes or not, or another of
+/// its names; in a translated script also by the name the translation changed, or the start of one that only it has, as
+/// PowerShell finds them. More than one is the error PowerShell gives.
+fn param_named(params: &[Param], text: &str, powershell: bool) -> Result<Option<usize>, String> {
+    let Some(name) = text.strip_prefix("--").or_else(|| text.strip_prefix('-')) else { return Ok(None) };
+    let name = name.split(':').next().unwrap_or(name);
+    let whole = params
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(name) || p.name.replace('-', "").eq_ignore_ascii_case(&name.replace('-', "")))
+        // (A name the translation changed, `$Env` as ps_env, is given as the script wrote it: 2026-12-15, a script's
+        // `-Env prod` went to no parameter)
+        .or_else(|| powershell.then(|| crate::translate::own_variable(name)).and_then(|own| params.iter().position(|p| p.name == own)))
+        .or_else(|| params.iter().position(|p| p.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))));
+    if whole.is_some() || !powershell || text.starts_with("--") || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        return Ok(whole);
+    }
+    let start = name.to_lowercase();
+    let own = |p: &Param| crate::translate::written_name(&p.name).to_lowercase();
+    let found: Vec<usize> = (0..params.len()).filter(|i| own(&params[*i]).starts_with(&start) || params[*i].aliases.iter().any(|a| a.to_lowercase().starts_with(&start))).collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        more => Err(ambiguous(name, more.iter().map(|i| crate::translate::written_name(&params[*i].name)))),
+    }
+}
+
+/// PowerShell's error for a parameter given twice.
+fn specified_twice(name: &str) -> String {
+    format!(
+        "Cannot bind parameter because parameter '{}' is specified more than once. To provide multiple values to parameters that can accept multiple values, use the array syntax. For example, \"-parameter value1,value2,value3\".",
+        crate::translate::written_name(name)
+    )
+}
+
+/// PowerShell's error for a parameter's name that more than one starts with.
+fn ambiguous<'a>(name: &str, matches: impl Iterator<Item = &'a str>) -> String {
+    let matches: Vec<String> = matches.map(|name| format!("-{name}")).collect();
+    format!("Parameter cannot be processed because the parameter name '{name}' is ambiguous. Possible matches include: {}.", matches.join(" "))
+}
+
+/// A parameter PowerShell gives every function with [CmdletBinding()], by its name, its short name or the start only it
+/// has, and whether it takes a value. More than one is the error PowerShell gives.
+fn common_parameter(name: &str) -> Result<Option<(&'static str, bool)>, String> {
+    const COMMON: &[(&str, &str, bool)] = &[
+        ("Verbose", "vb", false),
+        ("Debug", "db", false),
+        ("WhatIf", "wi", false),
+        ("Confirm", "cf", false),
+        ("ErrorAction", "ea", true),
+        ("ErrorVariable", "ev", true),
+        ("WarningAction", "wa", true),
+        ("WarningVariable", "wv", true),
+        ("InformationAction", "infa", true),
+        ("InformationVariable", "iv", true),
+        ("OutVariable", "ov", true),
+        ("OutBuffer", "ob", true),
+        ("PipelineVariable", "pv", true),
+        ("ProgressAction", "proga", true),
+    ];
+    if let Some((long, _, takes)) = COMMON.iter().find(|(long, short, _)| long.eq_ignore_ascii_case(name) || short.eq_ignore_ascii_case(name)) {
+        return Ok(Some((long, *takes)));
+    }
+    let start = name.to_lowercase();
+    // (-WhatIf and -Confirm are only a function's that says it supports them)
+    let found: Vec<_> = COMMON.iter().filter(|(long, ..)| !matches!(*long, "WhatIf" | "Confirm") && long.to_lowercase().starts_with(&start)).collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [(long, _, takes)] => Ok(Some((long, *takes))),
+        more => Err(ambiguous(name, more.iter().map(|(long, ..)| *long))),
+    }
+}
+
 /// A script being run: its file and arguments.
 struct Frame {
     path: Option<PathBuf>,
     /// For a translated script, the PowerShell line each of its lines came from
     lines: Option<LineMap>,
     args: Vec<Value>,
+    /// Which of `args` were written as parameters' names
+    named: Vec<bool>,
+    /// Whether it was started by its program's arguments, not called by a script
+    started: bool,
     /// The script's own scope, which `script name = …` sets (PowerShell's `$script:`)
     scope: usize,
 }
@@ -172,6 +261,8 @@ pub struct Shell {
     pub dirs: Vec<PathBuf>,
     pub status: i32,
     pub options: Options,
+    /// The scripts already said to have something that can't be translated
+    said: HashSet<String>,
     pub system: Arc<dyn System>,
     pub stdout: Term,
     pub stderr: Term,
@@ -239,12 +330,13 @@ impl Shell {
             dirs: Vec::new(),
             status: 0,
             options: Options::default(),
+            said: HashSet::new(),
             system: config.system,
             stdout: config.stdout,
             stderr: config.stderr,
             stdin: config.stdin,
             color: config.color,
-            frames: vec![Frame { path: None, lines: None, args: Vec::new(), scope: 0 }],
+            frames: vec![Frame { path: None, lines: None, args: Vec::new(), named: Vec::new(), started: false, scope: 0 }],
             calls: 0,
             errs: ErrTo::Term,
             last_program: false,
@@ -276,6 +368,7 @@ impl Shell {
 
     /// A program to run here: in this folder, with this environment, ended when this shell's programs are cancelled.
     pub fn spawn(&self, program: String, args: Vec<String>) -> Spawn {
+        let args = if HOSTED.with(std::cell::Cell::get) { hosted_args(&program, args, std::env::current_exe().ok()) } else { args };
         Spawn { program, args, cwd: self.cwd.clone(), env: self.env.clone(), cancel: self.cancel.clone() }
     }
 
@@ -399,7 +492,12 @@ impl Shell {
             }
         }
         if name == "args" {
-            return Value::list(self.frames.last().map(|f| f.args.clone()).unwrap_or_default());
+            let Some(frame) = self.frames.last() else { return Value::list(Vec::new()) };
+            // (A script with no parameters is given them all, a name and its value apart, as bind leaves them)
+            return match crate::value::powershell_text() {
+                true => args_value(frame.args.iter().cloned().zip(frame.named.iter().copied().chain(std::iter::repeat(false))).flat_map(|(value, named)| left_apart(value, named)).collect(), frame.started),
+                false => Value::list(frame.args.clone()),
+            };
         }
         self.env_var(name).map(|v| Value::Str(v.to_string())).unwrap_or(Value::Null)
     }
@@ -548,9 +646,14 @@ impl Shell {
         self.keep(text);
     }
 
-    /// Writes an error line, in red when the shell shows colors.
+    /// Whether what `print` writes keeps the color it was given, and what `eprint` writes.
+    pub(crate) fn prints_color(&self, errors: bool) -> bool {
+        if errors { self.stderr.errors_take_color() } else { self.stdout.output_takes_color() }
+    }
+
+    /// Writes an error line, in red when the shell shows colors and its errors go where colors are seen.
     pub fn write_err(&self, text: &str) {
-        let line = if self.color { format!("\x1b[31m{text}\x1b[0m\n") } else { format!("{text}\n") };
+        let line = if self.color && self.stderr.errors_take_color() { format!("\x1b[31m{text}\x1b[0m\n") } else { format!("{text}\n") };
         self.stderr.write_err(line.as_bytes());
         self.keep(&format!("{text}\n"));
     }
@@ -678,8 +781,13 @@ impl Shell {
         // (Whole, so $scriptdir is its folder however it was named)
         let whole = normalize(&self.cwd.join(path));
         let path = whole.as_path();
-        let Script { block, lines, powershell } = match load_script_as(path, powershell) {
-            Ok(loaded) => loaded,
+        let Script { block, lines, powershell } = match self.ready(path, powershell) {
+            Ok(Ready::Script(loaded)) => loaded,
+            Ok(Ready::Pwsh(pwsh)) => {
+                let mut rest = vec!["-File".to_string(), crate::value::path_text(path)];
+                rest.extend(args);
+                return self.pwsh_instead(pwsh, rest);
+            }
             // (A PowerShell script exits as `pwsh -File` does: 64 when there's no such file, 1 when it can't be read)
             Err(message) => {
                 self.write_err(&format!("proxsh: {message}"));
@@ -691,7 +799,8 @@ impl Shell {
             }
         };
         let scope = self.scopes.len() - 1;
-        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: args.into_iter().map(Value::Str).collect(), scope });
+        let named = args.iter().map(|arg| names_parameter(arg)).collect();
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: args.into_iter().map(Value::Str).collect(), named, started: true, scope });
         let was = crate::value::set_powershell_text(powershell);
         let mut out = Out::Print;
         let code = match self.run_block(&block, &mut out) {
@@ -709,10 +818,30 @@ impl Shell {
 
     /// Runs a script in this scope (as `source` does), its own path and arguments known to it as a script's are.
     pub fn source_file(&mut self, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
-        let Script { block, lines, powershell } = load_script(path).map_err(Flow::Fail)?;
+        let named = args.iter().map(|arg| matches!(arg, Value::Str(text) if names_parameter(text))).collect();
+        self.source_named(path, args, named, out)
+    }
+
+    /// A script to run as part of this one, which PowerShell can't: what in it can't be translated is said, and it runs
+    /// as far as it can be.
+    fn load_sourced(&mut self, path: &Path) -> Result<Script, String> {
+        if is_powershell(path)
+            && let Ok(text) = read_script(path)
+            && let Err(refused) = crate::translate::powershell(&text)
+            && self.said.insert(crate::value::path_text(path))
+        {
+            let problems: String = problem_lines(&refused, None).iter().map(|problem| format!("\n  {problem}")).collect();
+            self.write_err(&format!("proxsh: {} can't be fully converted from PowerShell:{problems}\nproxsh: it's dot-sourced into a script already running, which pwsh can't take over, so it runs only as far as it can be converted.", path.display()));
+        }
+        load_script(path)
+    }
+
+    /// Runs a script as `source_file` does, knowing which arguments were written as parameters' names.
+    fn source_named(&mut self, path: &Path, args: Vec<Value>, named: Vec<bool>, out: &mut Out) -> Res<()> {
+        let Script { block, lines, powershell } = self.load_sourced(path).map_err(Flow::Fail)?;
         // (Sourced, it runs in its caller's scope: its script scope is the caller's)
         let scope = self.frames.last().map_or(0, |f| f.scope);
-        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, scope });
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, named, started: false, scope });
         let was = crate::value::set_powershell_text(powershell);
         let result = match self.run_block(&block, out) {
             Err(Flow::Return(_)) => Ok(()),
@@ -863,9 +992,10 @@ impl Shell {
                 Ok(())
             }
             StmtKind::Params(params) => {
-                let args = self.frames.last().map(|f| f.args.clone()).unwrap_or_default();
-                let rest = self.bind(params, args, None, "the script")?;
-                self.set_var("args", Value::list(rest));
+                let (args, named, started) = self.frames.last().map(|f| (f.args.clone(), f.named.clone(), f.started)).unwrap_or_default();
+                let named = crate::value::powershell_text().then_some(named.as_slice());
+                let rest = self.bind(params, args, named, "the script")?;
+                self.set_var("args", args_value(rest, started));
                 Ok(())
             }
             StmtKind::Try { body, catch, finally } => {
@@ -1256,6 +1386,13 @@ impl Shell {
             if let Some(builtin) = builtins::find(&name) {
                 return Ok(Target2::Builtin(name, builtin));
             }
+        } else if name.eq_ignore_ascii_case("kill")
+            && crate::value::powershell_text()
+            && self.system.os() == "windows"
+            && let Some(builtin) = builtins::find("kill")
+        {
+            // (PowerShell's `kill` is the computer's program on Linux and macOS, and Stop-Process on Windows)
+            return Ok(Target2::Builtin("kill".into(), builtin));
         }
         let lower = name.to_lowercase();
         let path_text = self.env_var("PATH").unwrap_or_default().to_string();
@@ -1333,6 +1470,11 @@ impl Shell {
     /// Runs a built-in command, function or script, with its redirections.
     fn run_internal(&mut self, command: &Command, target: Target2, input: Option<Vec<Value>>, out: &mut Out) -> Res<bool> {
         let (args, bare) = self.marked_args(&command.args)?;
+        // (A built-in command's words; run and source pass on what a splat gives whole, for what they run)
+        let (args, bare) = match &target {
+            Target2::Builtin(name, _) if !matches!(name.as_str(), "run" | "run-own" | "source") => plain_words(args, bare),
+            _ => (args, bare),
+        };
         let redirects = self.redirects(command)?;
         let input = match &redirects.stdin {
             Some(path) => Some(read_input_file(path)?),
@@ -1378,10 +1520,11 @@ impl Shell {
             Target2::Builtin(name, run) => {
                 // (A built-in command succeeds unless it says otherwise, as exists does)
                 self.status = 0;
+                let (args, bare) = if matches!(name.as_str(), "run" | "run-own" | "source") { (args, bare) } else { plain_words(args, bare) };
                 builtins::invoke(self, run, builtins::Call { name, args, bare, input }, out)
             }
             Target2::Function(def) => self.call_function(&def, args, &bare, input, out),
-            Target2::Script(path) => self.call_script(&path, args, out),
+            Target2::Script(path) => self.call_script(&path, args, bare, out),
             Target2::Missing(name) => {
                 self.errs = errs;
                 self.status = 127;
@@ -1593,7 +1736,7 @@ impl Shell {
         let options = self.options;
         let result = (|| {
             let rest = self.bind(&def.params, args, Some(bare), &def.name)?;
-            self.set_var("args", Value::list(rest));
+            self.set_var("args", args_value(rest, false));
             self.set_var("input", Value::list(input.unwrap_or_default()));
             self.status = 0;
             self.unrolled(out, |shell, out| match shell.function_body(def, out) {
@@ -1629,34 +1772,70 @@ impl Shell {
     /// Binds arguments to parameters in the innermost scope: `--name value` (or `-Name value`, any case) by name,
     /// switches when named, the rest in order. Gives what no parameter took, in order, or binds it to the `...rest`
     /// parameter. `bare`: which arguments were written bare, when known.
-    fn bind(&mut self, params: &[Param], args: Vec<Value>, bare: Option<&[bool]>, what: &str) -> Res<Vec<Value>> {
+    fn bind(&mut self, params: &Params, args: Vec<Value>, bare: Option<&[bool]>, what: &str) -> Res<Vec<(Value, bool)>> {
         let mut bound: Vec<Option<Value>> = vec![None; params.len()];
         let powershell = crate::value::powershell_text();
         // (What no name took, by its place: what may go to the parameters in order, and what may not, a `-name` no
         // parameter has, with its value, as PowerShell keeps them)
         let (mut positional, mut unknown) = (Vec::new(), Vec::new());
-        let named = |text: &str| -> Option<usize> {
-            let name = text.strip_prefix("--").or_else(|| text.strip_prefix('-'))?;
-            let name = name.split(':').next().unwrap_or(name);
-            params.iter().position(|p| p.name.eq_ignore_ascii_case(name) || p.name.replace('-', "").eq_ignore_ascii_case(&name.replace('-', "")))
-        };
+        let named = |text: &str| param_named(params, text, powershell);
         // (In a translated script, only a word written as a parameter names one: `'-n'` and a variable holding it are
         // values)
-        let quoted = |at: usize, text: &str| powershell && !text.trim_end_matches(':').contains(':') && bare.is_some_and(|bare| !bare.get(at).copied().unwrap_or(false));
+        let quoted = |at: usize, text: &str| powershell && !(text.starts_with("--") && text.contains(':')) && bare.is_some_and(|bare| !bare.get(at).copied().unwrap_or(false));
         let parameter = |at: usize, value: &Value| matches!(value, Value::Str(text) if text.strip_prefix('-').is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_')) && !quoted(at, text));
+        // (A parameter every function with [CmdletBinding()] has, named by an argument)
+        let common_named = |arg: &Value| match arg {
+            Value::Str(text) if powershell => common_parameter(text.trim_start_matches('-').split(':').next().unwrap_or_default()).map_err(Flow::Error),
+            _ => Ok(None),
+        };
+        // (The parameters given, in the order $PSBoundParameters has them: those named, then those by place)
+        let mut order: Vec<Result<usize, (&str, Value)>> = Vec::new();
         let mut args = args.into_iter().enumerate().peekable();
         while let Some((at, arg)) = args.next() {
+            // (What a splat gives: a hashtable's value goes to the parameter its key names, a switch's too)
+            let mut given_value = None;
+            let arg = match crate::value::Given::of(&arg) {
+                Some(crate::value::Given::Pair(name, value)) => {
+                    let word = format!("-{name}");
+                    if let Some(i) = named(&word).map_err(Flow::Error)? {
+                        if bound[i].is_some() {
+                            return Err(Flow::Error(specified_twice(&params[i].name)));
+                        }
+                        bound[i] = Some(if params[i].switch { Value::Bool(value.truthy()) } else { value });
+                        order.push(Ok(i));
+                        continue;
+                    }
+                    given_value = Some(value);
+                    Value::Str(format!("{word}:"))
+                }
+                Some(crate::value::Given::Word(word, value)) => {
+                    given_value = value;
+                    Value::Str(word)
+                }
+                None => arg,
+            };
+            let was_given = given_value.is_some();
+            let quoted = |at: usize, text: &str| !was_given && quoted(at, text);
+            let parameter = |at: usize, value: &Value| was_given || parameter(at, value);
+            let mut args_next = |args: &mut std::iter::Peekable<std::iter::Enumerate<std::vec::IntoIter<Value>>>| given_value.take().or_else(|| args.next().map(|(_, value)| value));
             let found = match &arg {
-                Value::Str(text) if text.starts_with('-') && !text.starts_with("---") && !quoted(at, text) => named(text),
+                Value::Str(text) if text.starts_with('-') && !text.starts_with("---") && !quoted(at, text) => named(text).map_err(Flow::Error)?,
                 _ => None,
             };
             // (`-Name:` with its value the next argument, as a PowerShell function's $args hold `-Name:value`, passed on
             // with @args: 2026-12-14, the value went to no parameter, or the wrong one. A switch given so is on, and
             // leaves its value to the next parameter, as PowerShell does there)
+            order.extend(found.map(Ok));
+            if powershell && let Some(i) = found && bound[i].is_some() {
+                return Err(Flow::Error(specified_twice(&params[i].name)));
+            }
             let colon = powershell && matches!(&arg, Value::Str(text) if text.len() > 2 && text.ends_with(':')) && parameter(at, &arg);
             match found {
-                Some(i) if colon && params[i].switch => bound[i] = Some(Value::Bool(true)),
-                Some(i) if colon => bound[i] = Some(args.next().map_or(Value::Null, |(_, value)| value)),
+                Some(i) if colon && params[i].switch => {
+                    bound[i] = Some(Value::Bool(true));
+                    positional.extend(was_given.then(|| args_next(&mut args)).flatten().map(|value| (at, value)));
+                }
+                Some(i) if colon => bound[i] = Some(args_next(&mut args).unwrap_or_default()),
                 Some(i) if params[i].switch => {
                     let text = arg.to_text();
                     bound[i] = Some(Value::Bool(match text.split_once(':') {
@@ -1671,67 +1850,118 @@ impl Shell {
                 }
                 Some(i) => match args.next() {
                     Some((_, value)) => bound[i] = Some(value),
+                    None if powershell => return Err(Flow::Error(format!("Missing an argument for parameter '{}'. Specify a parameter of type 'System.Object' and try again.", crate::translate::written_name(&params[i].name)))),
                     None => return Err(Flow::Error(format!("{what}: --{} needs a value", params[i].name))),
                 },
+                // (One that takes no more than its parameters refuses a name it hasn't, as PowerShell does one with
+                // [CmdletBinding()] or [Parameter()]: 2026-12-15, the script ran without what it was given)
+                None if params.strict && parameter(at, &arg) && (common_named(&arg)?.is_some() || !params.iter().any(|p| p.rest)) => {
+                    let text = arg.to_text();
+                    let (name, value) = text.trim_start_matches('-').split_once(':').map_or((text.trim_start_matches('-'), None), |(n, v)| (n, Some(v.to_string())));
+                    let Some(common) = common_named(&arg)? else {
+                        return Err(Flow::Error(if powershell { format!("A parameter cannot be found that matches parameter name '{name}'.") } else { format!("{what}: no parameter takes '{text}'") }));
+                    };
+                    let value = match value.filter(|v| !v.is_empty()) {
+                        Some(value) => Some(Value::Str(value)),
+                        None if colon || common.1 => args_next(&mut args),
+                        None => None,
+                    };
+                    let on = value.as_ref().is_none_or(|v| !matches!(v.to_text().trim_start_matches('$').to_lowercase().as_str(), "false" | "0"));
+                    // ($PSBoundParameters has these too: a script reads ['Debug'] there, 2026-12-15)
+                    order.push(Err((common.0, if common.1 { value.clone().unwrap_or_default() } else { Value::Bool(on) })));
+                    match common.0.to_lowercase().as_str() {
+                        // (What it would only describe or ask about isn't done instead)
+                        "whatif" | "confirm" if on => {
+                            return Err(Flow::Error(format!("A parameter cannot be found that matches parameter name '{name}'.")));
+                        }
+                        "erroraction" => self.options.stop_on_error = value.is_some_and(|v| v.to_text().eq_ignore_ascii_case("stop")),
+                        _ => {}
+                    }
+                }
                 None if powershell && bare.is_some() && parameter(at, &arg) => {
-                    unknown.push((at, arg));
-                    unknown.extend(args.next_if(|(at, next)| colon || !(parameter(*at, next) || matches!(next, Value::Str(text) if text.starts_with("--") && !quoted(*at, text) && named(text).is_some()))));
+                    unknown.extend(left_apart(arg, true).into_iter().map(|(value, name)| (at, value, name)));
+                    if let Some(value) = given_value.take() {
+                        unknown.push((at, value, false));
+                        continue;
+                    }
+                    unknown.extend(args.next_if(|(at, next)| colon || !(parameter(*at, next) || matches!(next, Value::Str(text) if text.starts_with("--") && !quoted(*at, text) && matches!(named(text), Ok(Some(_)))))).map(|(at, value)| (at, value, false)));
                 }
                 None => positional.push((at, arg)),
             }
         }
         let mut positional = positional.into_iter();
-        for (i, param) in params.iter().enumerate() {
-            if bound[i].is_none() && !param.switch && !param.rest {
+        let mut places: Vec<usize> = (0..params.len()).filter(|i| params[*i].place.is_some()).collect();
+        places.sort_by_key(|i| params[*i].place);
+        for i in places {
+            if bound[i].is_none() {
                 bound[i] = positional.next().map(|(_, value)| value);
+                order.extend(bound[i].is_some().then_some(Ok(i)));
             }
         }
-        unknown.extend(positional);
-        unknown.sort_by_key(|(at, _)| *at);
-        let mut left: Vec<Value> = unknown.into_iter().map(|(_, value)| value).collect();
+        unknown.extend(positional.map(|(at, value)| (at, value, false)));
+        unknown.sort_by_key(|(at, ..)| *at);
+        let mut left: Vec<(Value, bool)> = unknown.into_iter().map(|(_, value, name)| (value, name)).collect();
         if let Some(i) = params.iter().position(|p| p.rest) {
             match &bound[i] {
                 None if left.is_empty() => {}
                 // (One list given for it is the list)
-                None if left.len() == 1 && matches!(left[0], Value::List(_)) => bound[i] = left.pop(),
-                None => bound[i] = Some(Value::list(std::mem::take(&mut left))),
+                None if left.len() == 1 && matches!(left[0].0, Value::List(_)) => bound[i] = left.pop().map(|(value, _)| value),
+                None => {
+                    let mut items = crate::value::Items::from(std::mem::take(&mut left).into_iter().map(|(value, _)| value).collect::<Vec<_>>());
+                    // (PowerShell's is a List, its items no longer marked as names)
+                    items.kind = powershell.then(|| "System.Collections.Generic.List`1[System.Object]".into());
+                    bound[i] = Some(Value::List(crate::value::shared(items)));
+                }
                 Some(_) => {}
             }
+            order.extend(bound[i].is_some().then_some(Ok(i)));
+        }
+        if params.strict && let Some((extra, _)) = left.first() {
+            let text = if matches!(extra, Value::Null) { "$null".to_string() } else { extra.to_text() };
+            return Err(Flow::Error(if powershell { format!("A positional parameter cannot be found that accepts argument '{text}'.") } else { format!("{what}: no parameter takes '{text}'") }));
         }
         // ($psbound: the parameters given, by name, as PowerShell's $PSBoundParameters)
-        let mut given = Map::new();
+        let mut given = Map::table();
+        for given_as in order {
+            let i = match given_as {
+                Ok(i) => i,
+                Err((name, value)) => {
+                    given.insert(name.to_string(), value);
+                    continue;
+                }
+            };
+            if let Some(value) = &bound[i] {
+                let name = if powershell { crate::translate::written_name(&params[i].name) } else { &params[i].name };
+                given.insert(name.to_string(), value.clone());
+            }
+        }
         for (i, param) in params.iter().enumerate() {
             let value = match bound[i].take() {
-                Some(value) => {
-                    given.insert(param.name.clone(), value.clone());
-                    value
-                }
-                None if param.switch => Value::Bool(false),
+                Some(value) => value,
+                None if param.switch && param.default.is_none() => Value::Bool(false),
                 None => match &param.default {
                     Some(expr) => self.eval(expr)?,
                     None => Value::Null,
                 },
             };
-            self.set_var(&param.name, value);
+            self.set_var(&param.variable(), value);
         }
         self.set_var("psbound", Value::map(given));
         Ok(left)
     }
 
-    fn call_script(&mut self, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
+    fn call_script(&mut self, path: &Path, args: Vec<Value>, named: Vec<bool>, out: &mut Out) -> Res<()> {
         if self.calls >= MOST_CALLS {
             return Err(Flow::Error(format!("{}: scripts called each other more than {MOST_CALLS} deep", path.display())));
         }
-        // (A PowerShell script with anything that isn't translated runs with PowerShell when it's installed; without
-        // it, it runs translated, failing where it reaches what isn't)
-        if let Some(pwsh) = self.untranslated_pwsh(path) {
-            return self.run_with_pwsh(pwsh, path, args, out);
-        }
-        let Script { block, lines, powershell } = load_script(path).map_err(Flow::Fail)?;
+        let Script { block, lines, powershell } = match self.ready(path, is_powershell(path)).map_err(Flow::Fail)? {
+            Ready::Script(script) => script,
+            Ready::Pwsh(pwsh) => return self.run_with_pwsh(pwsh, path, args, named, out),
+        };
         let map = lines.clone();
         self.scopes.push(HashMap::new());
         let scope = self.scopes.len() - 1;
-        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, scope });
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args, named, started: false, scope });
         self.calls += 1;
         let line = self.line;
         self.status = 0;
@@ -1773,17 +2003,86 @@ impl Shell {
         result
     }
 
-    /// PowerShell, when it's installed and this is a PowerShell script its translator refuses (one using Pester, say),
-    /// so a translated script can still call it, as a program running a script uses PowerShell for one it can't
-    /// translate (2026-12-10: a Publish run by Proxy Terminal failed calling its Pester tests' script).
-    fn untranslated_pwsh(&self, path: &Path) -> Option<String> {
-        if !is_powershell(path) {
-            return None;
+    /// A script to run, translated when it's PowerShell. One that can't all be translated (or that dot-sources one that
+    /// can't) is PowerShell's to run, when it's installed, so it does what it does there; what can't be is said first.
+    /// Without PowerShell that's said too, and the script runs translated, failing where it reaches what isn't
+    /// (2026-12-15: it ran so with PowerShell there, stopping part way).
+    fn ready(&mut self, path: &Path, powershell: bool) -> Result<Ready, String> {
+        let Some(text) = powershell.then(|| read_script(path).ok()).flatten() else {
+            return load_script_as(path, powershell).map(Ready::Script);
+        };
+        let problems = match crate::translate::powershell(&text) {
+            Ok(translated) => {
+                let problems = self.sourced_problems(&translated.sourced, path);
+                if problems.is_empty() {
+                    return parsed(path, translated.text, Some(translated.lines), true).map(Ready::Script);
+                }
+                problems
+            }
+            Err(refused) => problem_lines(&refused, None),
+        };
+        match self.said_untranslated(&crate::value::path_text(path), &problems) {
+            Some(pwsh) => Ok(Ready::Pwsh(pwsh)),
+            None => load_script_as(path, powershell).map(Ready::Script),
         }
-        let text = read_script(path).ok()?;
-        crate::translate::powershell(&text).is_err().then_some(())?;
+    }
+
+    /// What can't be translated in the scripts a script dot-sources, and those they do: they run as part of it, so it
+    /// can't be translated either.
+    fn sourced_problems(&mut self, sourced: &[String], by: &Path) -> Vec<String> {
+        let mut seen = HashSet::from([by.to_path_buf()]);
+        let problems = self.problems_in(sourced, by, &mut seen);
+        if !problems.is_empty() {
+            // (Said with this one's, not again as each is run)
+            self.said.extend(seen.iter().filter(|path| *path != by).map(|path| crate::value::path_text(path)));
+        }
+        problems
+    }
+
+    fn problems_in(&self, sourced: &[String], by: &Path, seen: &mut HashSet<PathBuf>) -> Vec<String> {
+        let dir = by.parent().map(crate::value::path_text).unwrap_or_default();
+        let mut problems = Vec::new();
+        for name in sourced {
+            let path = normalize(&self.cwd.join(name.replace("$PSScriptRoot", &dir)));
+            if !is_powershell(&path) || !seen.insert(path.clone()) {
+                continue;
+            }
+            let Ok(text) = read_script(&path) else { continue };
+            match crate::translate::powershell(&text) {
+                Ok(translated) => problems.extend(self.problems_in(&translated.sourced, &path, seen)),
+                Err(refused) => problems.extend(problem_lines(&refused, Some(&path))),
+            }
+        }
+        problems
+    }
+
+    /// Says what in a PowerShell script (or command) can't be translated, and that PowerShell runs it instead, giving
+    /// its program, or that it isn't installed. Said once for a script this runs more than once.
+    pub(crate) fn said_untranslated(&mut self, what: &str, problems: &[String]) -> Option<String> {
+        const MOST: usize = 20;
+        let pwsh = self.pwsh();
+        if self.said.insert(what.to_string()) {
+            let mut lines = vec![format!("proxsh: {what} can't be fully converted from PowerShell:")];
+            lines.extend(problems.iter().take(MOST).map(|problem| format!("  {problem}")));
+            if problems.len() > MOST {
+                lines.push(format!("  and {} more", problems.len() - MOST));
+            }
+            lines.push(match &pwsh {
+                Some(_) => "proxsh: running it with pwsh instead.".into(),
+                None => "proxsh: pwsh isn't available to run it instead, so it runs only as far as it can be converted.".into(),
+            });
+            self.write_err(&lines.join("\n"));
+        }
+        pwsh
+    }
+
+    /// PowerShell's program, when it's installed (one that is this program by another name isn't it).
+    pub(crate) fn pwsh(&self) -> Option<String> {
         let path_text = self.env_var("PATH").unwrap_or_default().to_string();
-        self.system.find("pwsh", &path_text, &self.cwd)
+        let found = self.system.find("pwsh", &path_text, &self.cwd)?;
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        let own = std::env::current_exe().ok().and_then(|own| real(&own));
+        (own.is_none() || real(Path::new(&found)) != own).then_some(found)
     }
 
     /// A script run as a process of its own (`run-own`) ended with `message`: said where errors go now, as that process
@@ -1800,16 +2099,78 @@ impl Shell {
 
     /// Runs a script with PowerShell, its output and exit code as a called script's: the code is $LASTEXITCODE, and
     /// doesn't stop a script for `set -e`, as a script's doesn't in PowerShell.
-    fn run_with_pwsh(&mut self, pwsh: String, path: &Path, args: Vec<Value>, out: &mut Out) -> Res<()> {
-        let mut texts = vec!["-NoProfile".to_string(), "-File".to_string(), crate::value::path_text(path)];
-        texts.extend(program_texts(args, None));
-        let spawn = self.spawn(pwsh, texts);
-        let stdin = if self.stdin { Input::Inherit } else { Input::Null };
-        let code = self.run_one(&spawn, stdin, out)?;
+    fn run_with_pwsh(&mut self, pwsh: String, path: &Path, args: Vec<Value>, bare: Vec<bool>, out: &mut Out) -> Res<()> {
+        let (args, bare) = (args.into_iter(), bare.into_iter().chain(std::iter::repeat(false)));
+        let words: Vec<(Value, bool)> = args.zip(bare).flat_map(|(value, bare)| match crate::value::Given::of(&value) {
+            // (A switch turned off is given so: left out, the script's own default would be used)
+            Some(crate::value::Given::Pair(name, Value::Bool(on))) => vec![(Value::Str(format!("-{name}:${on}")), true)],
+            Some(given) => given.words(),
+            None => vec![(value, bare)],
+        }).collect();
+        let path = crate::value::path_text(path);
+        let mut texts = pwsh_switches();
+        if words.iter().any(|(value, _)| !matches!(value, Value::Str(_) | Value::Int(_) | Value::Float(_))) {
+            // (-File gives a script only text: a list, a map or $null is written in a command that runs the script)
+            let args: String = words.iter().map(|(value, bare)| format!(" {}", if *bare { value.to_text() } else { powershell_literal(value, 0) })).collect();
+            texts.extend(["-Command".to_string(), format!("& {}{args}; exit $LASTEXITCODE", powershell_literal(&Value::Str(path), 0))]);
+        } else {
+            texts.extend(["-File".to_string(), path]);
+            texts.extend(words.into_iter().map(|(value, _)| value.to_text()));
+        }
+        let code = self.pwsh_code(pwsh, texts, out)?;
         self.status = code;
         self.last_program = false;
         self.set_global("exitcode", Value::Int(code as i64));
         Ok(())
+    }
+
+    /// Runs PowerShell with these arguments, giving its exit code.
+    fn pwsh_code(&mut self, pwsh: String, texts: Vec<String>, out: &mut Out) -> Res<i32> {
+        let spawn = self.spawn(pwsh, texts);
+        let stdin = if self.stdin { Input::Inherit } else { Input::Null };
+        self.run_one(&spawn, stdin, out)
+    }
+
+    /// Runs PowerShell in place of this program (a script or command it was started for can't all be translated), giving
+    /// its exit code.
+    fn pwsh_instead(&mut self, pwsh: String, rest: Vec<String>) -> i32 {
+        let mut texts = pwsh_switches();
+        texts.extend(rest);
+        match self.pwsh_code(pwsh, texts, &mut Out::Print) {
+            Ok(code) => code,
+            Err(flow) => self.finish(flow),
+        }
+    }
+
+    /// Runs a PowerShell command given as text (`-Command`), giving its exit code.
+    pub fn run_powershell(&mut self, text: &str, args: Vec<String>) -> i32 {
+        let cwd = self.cwd.join("command");
+        let (translated, problems) = match crate::translate::powershell(text) {
+            Ok(translated) => {
+                let problems = self.sourced_problems(&translated.sourced, &cwd);
+                (Some(translated), problems)
+            }
+            Err(refused) => (None, problem_lines(&refused, None)),
+        };
+        let translated = match translated.filter(|_| problems.is_empty()) {
+            Some(translated) => translated,
+            None => match self.said_untranslated("the command", &problems) {
+                Some(pwsh) => {
+                    let mut rest = vec!["-Command".to_string(), text.to_string()];
+                    rest.extend(args);
+                    return self.pwsh_instead(pwsh, rest);
+                }
+                None => match crate::translate::powershell_to_run(text) {
+                    Ok(translated) => translated,
+                    Err(_) => return 1,
+                },
+            },
+        };
+        self.set_args(args);
+        crate::value::set_powershell_text(true);
+        let code = self.run_source(&translated.text);
+        self.end_formatting();
+        code
     }
 
     /// Runs a block value with `$it` set, as `where` and `each` do, giving its output.
@@ -1890,11 +2251,10 @@ impl Shell {
             redirects: Vec::new(),
             program: false,
         };
-        let items = |args: Vec<Value>| args.into_iter().flat_map(Value::into_items).collect();
         match self.resolve(&command)? {
-            Target2::Script(script) => self.source_file(&script, items(args), out),
+            Target2::Script(script) => self.source_named(&script, args, bare, out),
             Target2::Function(def) => self.dot_function(&def, args, &bare, input, out),
-            Target2::Missing(_) if path.is_file() => self.source_file(path, items(args), out),
+            Target2::Missing(_) if path.is_file() => self.source_named(path, args, bare, out),
             Target2::Missing(name) => {
                 self.status = 127;
                 Err(if self.trying > 0 { Flow::Error(not_recognized(&name)) } else { Flow::Fail(format!("{name}: command not found")) })
@@ -1913,7 +2273,7 @@ impl Shell {
         self.calls += 1;
         let result = (|| {
             let rest = self.bind(&def.params, args, Some(bare), &def.name)?;
-            self.set_var("args", Value::list(rest));
+            self.set_var("args", args_value(rest, false));
             self.set_var("input", Value::list(input.unwrap_or_default()));
             self.status = 0;
             self.unrolled(out, |shell, out| match shell.function_body(def, out) {
@@ -1945,10 +2305,11 @@ impl Shell {
         match target {
             Target2::Builtin(name, run) => {
                 self.status = 0;
+                let (args, bare) = if matches!(name.as_str(), "run" | "run-own" | "source") { (args, bare) } else { plain_words(args, bare) };
                 builtins::invoke(self, run, builtins::Call { name, args, bare, input }, out)
             }
             Target2::Function(def) => self.call_function(&def, args, &bare, input, out),
-            Target2::Script(path) => self.call_script(&path, args, out),
+            Target2::Script(path) => self.call_script(&path, args, bare, out),
             Target2::Missing(name) => {
                 self.status = 127;
                 fail(format!("{name}: command not found"))
@@ -2030,7 +2391,8 @@ impl Shell {
             }
             if let [WordPart::Expr(expr)] = word.parts.as_slice() {
                 let value = self.eval(expr)?;
-                // (A splat's words are arguments of their own, its -names flags, as PowerShell's @name gives them)
+                // (A splat's words are arguments of their own, its -names flags, as PowerShell's @name gives them; what
+                // is given by how it's taken stays whole: `Given`)
                 let words = match &value {
                     Value::Map(map) if map.borrow().1 == crate::value::MapKind::Splat => match map.borrow().get("Splat") {
                         Some(Value::List(words)) => Some(words.borrow().to_vec()),
@@ -2040,9 +2402,13 @@ impl Shell {
                 };
                 if let Some(words) = words {
                     for word in words.iter() {
-                        // (`--name` is no parameter's name in PowerShell)
-                        bare.push(matches!(word, Value::Str(s) if s.starts_with('-') && !(crate::value::powershell_text() && s.starts_with("--"))));
-                        values.push(word.clone());
+                        let (word, name) = match crate::value::Given::of(word) {
+                            Some(crate::value::Given::Word(word, None)) => (Value::Str(word), true),
+                            // (In Proxy Terminal's own language, a word starting with a dash is one)
+                            _ => (word.clone(), !crate::value::powershell_text() && matches!(word, Value::Str(text) if text.starts_with('-'))),
+                        };
+                        bare.push(name);
+                        values.push(word);
                     }
                     continue;
                 }
@@ -2559,15 +2925,87 @@ pub fn values_text(values: &[Value]) -> String {
     text
 }
 
+/// Arguments with each thing a splat gave whole (`Given`) as a built-in command's words.
+pub(crate) fn plain_words(args: Vec<Value>, bare: Vec<bool>) -> (Vec<Value>, Vec<bool>) {
+    args.into_iter()
+        .zip(bare.into_iter().chain(std::iter::repeat(false)))
+        .flat_map(|(value, bare)| match crate::value::Given::of(&value) {
+            Some(given) => given.words(),
+            None => vec![(value, bare)],
+        })
+        .unzip()
+}
+
+/// Whether a program's argument is a parameter's name to the PowerShell script it's given to, as `pwsh -File` reads it.
+fn names_parameter(text: &str) -> bool {
+    text.strip_prefix('-').is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+}
+
+/// An argument no parameter takes as $args holds it, with whether it's a parameter's name: `-m:2` is `-m:` and `2`.
+fn left_apart(value: Value, named: bool) -> Vec<(Value, bool)> {
+    if let Some(given) = crate::value::Given::of(&value) {
+        return match given {
+            crate::value::Given::Pair(name, value) => vec![(Value::Str(format!("-{name}:")), true), (value, false)],
+            given => given.words(),
+        };
+    }
+    match &value {
+        Value::Str(text) if named && !text.starts_with("--") => match text.split_once(':') {
+            Some((name, rest)) if !rest.is_empty() => vec![(Value::Str(format!("{name}:")), true), (Value::Str(rest.to_string()), false)],
+            _ => vec![(value, true)],
+        },
+        _ => vec![(value, false)],
+    }
+}
+
+/// A function's or script's $args: what no parameter took, knowing which are parameters' names. `started`: the script
+/// was started by its program's arguments, where pwsh takes the colon off a name.
+fn args_value(left: Vec<(Value, bool)>, started: bool) -> Value {
+    let mut names = Vec::new();
+    let values: Vec<Value> = left
+        .into_iter()
+        .map(|(value, named)| match value {
+            Value::Str(text) if named => {
+                let text = if started { text.trim_end_matches(':').to_string() } else { text };
+                names.push(text.clone());
+                Value::Str(text)
+            }
+            other => other,
+        })
+        .collect();
+    let mut items = crate::value::Items::from(values);
+    items.names = (!names.is_empty() && crate::value::powershell_text()).then(|| names.into());
+    Value::List(crate::value::shared(items))
+}
+
 /// A program's arguments as the texts it's given. In a translated script a bare `-name:` and the value after it are one
-/// (`-m:2`), as they were written: a function's $args hold them apart, so `dotnet @args` passed `-m:` and `2`, which
-/// stopped a build (2026-12-14; pwsh itself loses the `-m:`). As pwsh does with `-name:$value`, a list gives one for
-/// each item, and null none. `bare`: which were written bare, when known.
+/// (`-m:2`), as they were written: as pwsh does with `-name:$value`, a list gives one for each item, and null none.
+/// What a function passes on is given as pwsh gives it, whatever it loses: `dotnet @args` gets only `2` of a bare
+/// `-m:2`, so a script that works here works in pwsh (2026-12-15). `bare`: which were written bare, when known.
 fn program_texts(args: Vec<Value>, bare: Option<&[bool]>) -> Vec<String> {
     let mut texts = Vec::new();
     let mut args = args.into_iter().enumerate();
     while let Some((at, arg)) = args.next() {
         let written = bare.is_none_or(|bare| bare.get(at).copied().unwrap_or(false));
+        match crate::value::Given::of(&arg) {
+            // (A hashtable's are `-name:value`, as pwsh writes them)
+            Some(crate::value::Given::Pair(name, value)) if crate::value::powershell_text() => {
+                let mut values = Vec::new();
+                program_args(value, &mut values);
+                texts.extend(values.into_iter().map(|value| format!("-{name}:{value}")));
+                continue;
+            }
+            // (pwsh passes on the value of $args' `-m:2` without its name)
+            Some(crate::value::Given::Word(_, Some(value))) => {
+                program_args(value, &mut texts);
+                continue;
+            }
+            Some(given) => {
+                given.words().into_iter().for_each(|(word, _)| program_args(word, &mut texts));
+                continue;
+            }
+            None => {}
+        }
         let name = match &arg {
             Value::Str(text) if written && crate::value::powershell_text() && text.len() > 2 && text.ends_with(':') && text.starts_with('-') && !text.starts_with("--") => text.clone(),
             _ => {
@@ -2596,6 +3034,16 @@ fn program_args(value: Value, texts: &mut Vec<String>) {
     };
     match value {
         Value::Null => {}
+        // (A list in a list is one argument, its items with spaces between, as pwsh gives it)
+        Value::List(items) if crate::value::powershell_text() => {
+            for item in owned(items) {
+                match item {
+                    Value::Null => {}
+                    Value::List(_) => texts.push(item.to_text()),
+                    other => texts.push(other.to_text()),
+                }
+            }
+        }
         Value::List(items) => owned(items).into_iter().for_each(|item| program_args(item, texts)),
         other => texts.push(other.to_text()),
     }
@@ -2894,6 +3342,16 @@ pub fn not_recognized(name: &str) -> String {
 
 /// What Proxy Terminal's Pester runner asks of the shell: a test file's scopes and frame, its functions kept and put
 /// back, and where it is.
+impl Shell {
+    /// Runs as a `try` runs, a missing command stopping it (a Pester test, Should -Throw's block, and a [ValidateScript()]).
+    pub(crate) fn as_try<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.trying += 1;
+        let result = run(self);
+        self.trying -= 1;
+        result
+    }
+}
+
 #[cfg(feature = "pester")]
 impl Shell {
     /// Starts running a test file's blocks as its script runs (its frame, so `$PSScriptRoot` is its folder, and a
@@ -2901,7 +3359,7 @@ impl Shell {
     pub(crate) fn enter_file(&mut self, path: &Path, lines: Option<LineMap>, powershell: bool) -> bool {
         self.scopes.push(HashMap::new());
         let scope = self.scopes.len() - 1;
-        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: Vec::new(), scope });
+        self.frames.push(Frame { path: Some(path.to_path_buf()), lines, args: Vec::new(), named: Vec::new(), started: false, scope });
         crate::value::set_powershell_text(powershell)
     }
 
@@ -2942,14 +3400,6 @@ impl Shell {
     pub(crate) fn colored(&self) -> bool {
         self.color
     }
-
-    /// Runs as a `try` runs, a missing command stopping it (a Pester test, and Should -Throw's block).
-    pub(crate) fn as_try<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        self.trying += 1;
-        let result = run(self);
-        self.trying -= 1;
-        result
-    }
 }
 
 /// A script file read, translated from PowerShell when it ends in `.ps1`.
@@ -2983,12 +3433,37 @@ pub struct Script {
 thread_local! {
     /// Whether the program was started with -NonInteractive (on the thread its shell runs on)
     static NON_INTERACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The -ExecutionPolicy the program was given, for PowerShell when it runs a script instead
+    static EXECUTION_POLICY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Whether the program is one with Proxy Terminal in it, started as it with --proxy-terminal (Task Proxy)
+    static HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sets whether the program was started with -NonInteractive, so nothing is asked for: for the shells run on this
 /// thread, as the program's arguments are read on the thread its shell runs on.
 pub fn set_non_interactive(on: bool) {
     NON_INTERACTIVE.with(|cell| cell.set(on));
+}
+
+/// Keeps the -ExecutionPolicy the program was given.
+pub fn set_execution_policy(policy: &str) {
+    EXECUTION_POLICY.with(|cell| *cell.borrow_mut() = Some(policy.to_string()));
+}
+
+/// Keeps that the program was started with --proxy-terminal, as one with Proxy Terminal in it is.
+pub fn set_hosted() {
+    HOSTED.with(|cell| cell.set(true));
+}
+
+/// A program's arguments, with --proxy-terminal first when it's this one, hosting Proxy Terminal, given PowerShell's:
+/// a script that runs another with the PowerShell running it (`(Get-Process -Id $PID).Path`) means Proxy Terminal, not
+/// the program it's in (`own`).
+fn hosted_args(program: &str, mut args: Vec<String>, own: Option<PathBuf>) -> Vec<String> {
+    let switch = |arg: &str| ["-noprofile", "-noninteractive", "-nologo", "-file", "-command", "-executionpolicy"].contains(&arg.to_lowercase().as_str());
+    if own.is_some_and(|own| own == Path::new(program)) && args.first().is_some_and(|arg| switch(arg)) {
+        args.insert(0, "--proxy-terminal".into());
+    }
+    args
 }
 
 /// Whether the program was started with -NonInteractive.
@@ -3016,6 +3491,52 @@ pub fn read_script(path: &Path) -> std::io::Result<String> {
     })
 }
 
+/// What runs a script: this shell, or PowerShell (its program).
+enum Ready {
+    Script(Script),
+    Pwsh(String),
+}
+
+/// What a script's translation refused, a line each, with the script's name when it isn't the one being run.
+fn problem_lines(refused: &crate::translate::Refused, path: Option<&Path>) -> Vec<String> {
+    let named = path.map(|path| format!("{}, ", path.display())).unwrap_or_default();
+    refused.problems.iter().map(|p| if p.line > 0 { format!("{named}line {}: {}", p.line, p.what) } else { format!("{named}{}", p.what) }).collect()
+}
+
+/// PowerShell's own switches for running something in place of this.
+fn pwsh_switches() -> Vec<String> {
+    let mut switches = vec!["-NoProfile".to_string()];
+    switches.extend(non_interactive().then(|| "-NonInteractive".to_string()));
+    if let Some(policy) = EXECUTION_POLICY.with(|cell| cell.borrow().clone()) {
+        switches.extend(["-ExecutionPolicy".to_string(), policy]);
+    }
+    switches
+}
+
+/// A value written as PowerShell.
+fn powershell_literal(value: &Value, depth: usize) -> String {
+    if depth > 32 {
+        return "$null".into();
+    }
+    match value {
+        Value::Null => "$null".into(),
+        Value::Bool(true) => "$true".into(),
+        Value::Bool(false) => "$false".into(),
+        Value::Int(_) | Value::Float(_) => format!("({})", value.to_text()),
+        Value::List(items) => format!("@({})", items.borrow().iter().map(|item| powershell_literal(item, depth + 1)).collect::<Vec<_>>().join(", ")),
+        Value::Map(map) => {
+            let map = map.borrow();
+            let entries: Vec<String> = map.0.iter().map(|(key, value)| format!("{} = {}", powershell_literal(&Value::Str(key.clone()), depth), powershell_literal(value, depth + 1))).collect();
+            format!("{}@{{ {} }}", if map.1.is_table() { "" } else { "[pscustomobject]" }, entries.join("; "))
+        }
+        // (PowerShell reads a curly quote as a straight one)
+        other => {
+            let text: String = other.to_text().chars().flat_map(|c| std::iter::repeat_n(c, if matches!(c, '\'' | '\u{2018}'..='\u{201b}') { 2 } else { 1 })).collect();
+            format!("'{text}'")
+        }
+    }
+}
+
 /// A script read and parsed, a `.ps1` translated.
 pub fn load_script(path: &Path) -> Result<Script, String> {
     load_script_as(path, is_powershell(path))
@@ -3038,12 +3559,18 @@ fn load_script_with(path: &Path, is_ps1: bool, put_off: bool) -> Result<Script, 
     let (source, lines, powershell) = if is_ps1 {
         let translate = if put_off { crate::translate::powershell_to_run } else { crate::translate::powershell };
         let translated = translate(&text).map_err(|refused| format!("can't run {} without PowerShell: {}", path.display(), refused))?;
-        (translated.text, Some(Rc::new(translated.lines)), true)
+        (translated.text, Some(translated.lines), true)
     } else {
         let marked = crate::translate::marks_powershell(&text);
         (text, None, marked)
     };
-    crate::parser::parse(&source).map(|block| Script { block, lines, powershell }).map_err(|e| {
+    parsed(path, source, lines, powershell)
+}
+
+/// A script's text in Proxy Terminal's language, parsed. `lines`: for one translated, the lines its own came from.
+fn parsed(path: &Path, source: String, lines: Option<Vec<usize>>, powershell: bool) -> Result<Script, String> {
+    let is_ps1 = lines.is_some();
+    crate::parser::parse(&source).map(|block| Script { block, lines: lines.map(Rc::new), powershell }).map_err(|e| {
         if is_ps1 {
             format!("{} translated to text Proxy Terminal can't read ({e}); this is a bug in the translator", path.display())
         } else {

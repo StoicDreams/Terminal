@@ -36,8 +36,10 @@ proxsh -NoProfile -File script.ps1 args    PowerShell's own way of running a scr
 PowerShell. Most common scripts give the same output, but it is **not a one-to-one match**, so check a script with
 `proxsh translate script.ps1` and compare its output with `pwsh` before relying on it. What to expect:
 
-- **It runs as far as it can.** A statement that can't be translated stops the script only when it's reached, with exit
-  code 1 and an error naming what isn't translated. `proxsh translate` names every such line without running the script.
+- **`pwsh` runs what can't be fully converted.** Before a script starts, `proxsh` checks that all of it, and the scripts
+  it dot-sources, can be translated. When something can't, it prints each problem with its line and runs the whole script
+  with `pwsh` instead. Without `pwsh` it says so, and runs the script only as far as it can: a statement that can't be
+  translated stops it when it's reached, with exit code 1. `proxsh translate` names the problems without running anything.
 - **Not translated:** PowerShell modules' own commands it hasn't got (Azure's `Az`, `Get-Counter`, remoting), classes
   with a constructor, `$this` or properties of their own,
   `Add-Type` and runspaces, .NET types and methods beyond the common ones, Pester commands beyond its own runner's, and
@@ -57,6 +59,8 @@ PowerShell. Most common scripts give the same output, but it is **not a one-to-o
   do; PowerShell resolves them from the folder the process started in.
 - **Regular expressions** use Proxy Terminal's own engine with .NET's syntax; a pattern that backtracks too long stops
   with an error.
+
+A script should work in PowerShell first: never change a `.ps1` only so that it runs in `proxsh`.
 
 Use `pwsh` when a script needs a PowerShell module, classes or wider .NET, or must match PowerShell exactly. The full
 list, with how to choose, is on [stoicdreams.com](https://www.stoicdreams.com/products/proxy-terminal/powershell).

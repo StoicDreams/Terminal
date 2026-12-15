@@ -139,6 +139,15 @@ pub trait System: Send + Sync {
     /// Stops a process at once, as .NET's Process.Kill does.
     fn stop(&self, pid: u32) -> std::io::Result<()>;
 
+    /// Sends a process, or a process group, a signal by its number. A computer without signals (Windows) stops a
+    /// process given one that ends it.
+    fn signal(&self, id: u32, group: bool, signal: i32) -> std::io::Result<()> {
+        if !group && matches!(signal, 1 | 2 | 3 | 6 | 9 | 15) {
+            return self.stop(id);
+        }
+        Err(std::io::Error::other("this computer has no such signal"))
+    }
+
     /// The TCP ports listened on, with the processes listening.
     fn listeners(&self) -> std::io::Result<Vec<Listener>>;
 
@@ -553,6 +562,11 @@ impl System for RealSystem {
         crate::computer::stop(pid)
     }
 
+    #[cfg(unix)]
+    fn signal(&self, id: u32, group: bool, signal: i32) -> std::io::Result<()> {
+        crate::computer::signal(id, group, signal)
+    }
+
     fn listeners(&self) -> std::io::Result<Vec<Listener>> {
         crate::computer::listeners()
     }
@@ -661,6 +675,8 @@ pub mod played {
         pub calls: Mutex<Vec<Spawn>>,
         pub started: Mutex<Vec<(Spawn, bool)>>,
         pub stopped: Mutex<Vec<u32>>,
+        /// The signals sent: to which process or group, and which signal
+        pub signals: Mutex<Vec<(u32, bool, i32)>>,
         pub processes: Mutex<Vec<ProcessInfo>>,
         pub listeners: Vec<Listener>,
         pub addresses: Vec<NetAddress>,
@@ -728,6 +744,7 @@ pub mod played {
                 calls: Mutex::default(),
                 started: Mutex::default(),
                 stopped: Mutex::default(),
+                signals: Mutex::default(),
                 processes: Mutex::default(),
                 listeners: Vec::new(),
                 addresses: Vec::new(),
@@ -860,6 +877,14 @@ pub mod played {
             };
             processes.remove(at);
             self.stopped.lock().unwrap().push(pid);
+            Ok(())
+        }
+
+        fn signal(&self, id: u32, group: bool, signal: i32) -> std::io::Result<()> {
+            if !group && !self.processes.lock().unwrap().iter().any(|p| p.id == id) {
+                return Err(std::io::Error::other(format!("no process {id}")));
+            }
+            self.signals.lock().unwrap().push((id, group, signal));
             Ok(())
         }
 

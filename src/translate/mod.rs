@@ -7,6 +7,7 @@ mod ps_lexer;
 pub mod powershell;
 
 pub use emit::variable_name;
+pub(crate) use emit::{own_variable, written_name};
 
 /// The characters PowerShell reads as a single quote: its own and the typographic ‘ ’ ‚ ‛.
 pub const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
@@ -35,6 +36,8 @@ pub fn ps_quoted(text: &str) -> String {
 pub struct Translation {
     pub text: String,
     pub scripts: Vec<String>,
+    /// The scripts it dot-sources, when their paths are written out (`$PSScriptRoot` as it is): they run as part of it
+    pub sourced: Vec<String>,
     /// For each line of `text`, the PowerShell line it came from (0 when none)
     pub lines: Vec<usize>,
 }
@@ -136,11 +139,13 @@ fn translate_with(source: &str, mut emitter: emit::Emitter) -> Result<Translatio
     let block = powershell::parse(source).map_err(|e| Refused {
         problems: vec![Problem { line: e.line, what: format!("PowerShell it can't read ({})", e.message) }],
     })?;
+    emitter.reads_bound = source.to_lowercase().split("psboundparameters").skip(1).any(|after| !after.starts_with(".containskey"));
     let Some((text, lines)) = emit::unmark(&emitter.script(&block)) else {
         return Err(Refused {
             problems: vec![Problem { line: 0, what: "its translation can't be read (a mark of its lines is out of place); this is a bug in the translator".into() }],
         });
     };
+    let sourced = std::mem::take(&mut emitter.sourced);
     let (mut problems, scripts) = emitter.finish();
     problems.extend(test_drives(source));
     if !problems.is_empty() {
@@ -160,7 +165,7 @@ fn translate_with(source: &str, mut emitter: emit::Emitter) -> Result<Translatio
             problems: vec![Problem { line: 0, what: format!("its translation can't be read ({error}); this is a bug in the translator") }],
         });
     }
-    Ok(Translation { text, scripts, lines })
+    Ok(Translation { text, scripts, sourced, lines })
 }
 
 /// The lines naming Pester's TestDrive: drive, which isn't a path Proxy Terminal knows (`$TestDrive` is): a path on

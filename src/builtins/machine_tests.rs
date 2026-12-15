@@ -131,7 +131,33 @@ fn kill_stops_processes_from_ps_and_needs_some() {
     assert_eq!(*played.stopped.lock().unwrap(), [12, 11]);
     let (_, err, _, _) = on(computer(), "kill 98 99");
     assert!(err.contains("kill: 98: no process 98; 99: no process 99"), "{err}");
-    assert!(on(computer(), "kill -1").1.contains("kill: '-1' isn't a process id"));
+    assert!(on(computer(), "kill x").1.contains("kill: 'x' isn't a process id"));
+}
+
+/// 2026-12-15: only -f was a flag, so `kill -TERM 12` failed and 12 went on running.
+#[test]
+fn kill_sends_signals_to_processes_and_groups() {
+    let (out, err, code, played) = on(computer(), "kill -TERM 12; kill -9 11; kill -s int 12; kill --signal SIGUSR1 12; ps --name node | kill -15; kill -KILL -- -40; kill -2 -41 12; kill -- -42; kill -0 11");
+    assert_eq!((out.as_str(), err.as_str(), code), ("", "", 0));
+    let sent = played.signals.lock().unwrap().clone();
+    let usr1 = if played.os == "macos" { 30 } else { 10 };
+    assert_eq!(sent, [(12, false, 15), (11, false, 9), (12, false, 2), (12, false, usr1), (12, false, 15), (40, true, 9), (12, false, 2), (41, true, 2), (42, true, 9), (11, false, 0)]);
+    assert!(played.stopped.lock().unwrap().is_empty());
+    for (script, why) in [
+        ("kill -TERM 98", "kill: 98: no process 98"),
+        ("kill -s NOPE 12", "kill: no signal 'NOPE'"),
+        ("kill -NOPE 12", "kill: no flag"),
+        ("kill -TERM", "kill: needs the processes to send the signal to"),
+        // (-1 is every process there is)
+        ("kill -TERM -- -1", "kill: '-1' isn't a process id"),
+        ("kill --name nothing", "kill: no process named nothing"),
+    ] {
+        let (_, err, code, played) = on(computer(), script);
+        assert!(err.contains(why) && code == 1, "{script}: {err}");
+        assert!(played.signals.lock().unwrap().is_empty(), "{script}");
+    }
+    let (_, err, _, played) = on(computer(), "kill -Name node; kill -Id 11 -Force");
+    assert_eq!((err.as_str(), played.stopped.lock().unwrap().as_slice()), ("", [12, 11].as_slice()));
 }
 
 #[test]

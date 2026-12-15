@@ -219,14 +219,16 @@ pub fn invoke(shell: &mut Shell, call: Call, out: &mut Out) -> Res<()> {
     // translator refuses goes there alone, the others running here, and its results are read back into this run.
     // Without PowerShell, such a file fails as a file whose discovery failed, saying why, and the others run)
     let refused = loaded.iter().any(|(_, l)| l.is_err());
-    let pwsh = if !not_followed.is_empty() || refused {
-        let path_text = shell.env_var("PATH").unwrap_or_default().to_string();
-        shell.system.find("pwsh", &path_text, &shell.cwd)
-    } else {
-        None
-    };
+    let pwsh = if !not_followed.is_empty() || refused { shell.pwsh() } else { None };
+    // (Said, as for any script PowerShell runs in place of this)
+    for (path, problem) in loaded.iter().filter_map(|(path, l)| l.as_ref().err().map(|e| (path, e))) {
+        let problem = problem.split_once(" without PowerShell: ").map_or(problem.as_str(), |(_, what)| what).to_string();
+        shell.said_untranslated(&crate::value::path_text(path), &[problem]);
+    }
     if !not_followed.is_empty() {
         if let Some(pwsh) = pwsh {
+            let why: Vec<String> = not_followed.iter().map(|n| format!("Pester's {n} isn't followed by Proxy Terminal's runner")).collect();
+            shell.said_untranslated("the Pester run", &why);
             return with_powershell(shell, &pwsh, &config, &settings, out);
         }
         let why: Vec<String> = not_followed.iter().map(|n| format!("Pester's {n} isn't followed by Proxy Terminal's runner")).collect();

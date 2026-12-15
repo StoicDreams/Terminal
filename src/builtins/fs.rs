@@ -809,10 +809,19 @@ const MODE_BITS: &[(&str, u32)] = &[
     ("none", 0),
 ];
 
-/// A file mode from .NET's UnixFileMode names ("UserRead, UserWrite, UserExecute") or its number.
+/// A file mode from .NET's UnixFileMode names ("UserRead, UserWrite, UserExecute") or its number: octal digits as chmod
+/// takes them (755, 0755, 0o755), or in a translated script the number itself, as .NET takes it (493).
 fn mode_bits(mode: &Value) -> Option<u32> {
-    if let Some(n) = mode.as_int() {
-        return u32::try_from(n).ok();
+    if crate::value::powershell_text() {
+        if let Some(n) = mode.as_int() {
+            return u32::try_from(n).ok();
+        }
+    } else {
+        let text = mode.to_text();
+        let digits = text.strip_prefix("0o").unwrap_or(&text);
+        if digits.starts_with(|c: char| c.is_ascii_digit()) {
+            return u32::from_str_radix(digits, 8).ok().filter(|bits| *bits <= 0o7777);
+        }
     }
     let mut bits = 0;
     for name in mode.to_text().split(',').map(|n| n.trim().to_lowercase()) {
@@ -822,10 +831,10 @@ fn mode_bits(mode: &Value) -> Option<u32> {
 }
 
 /// `file-mode path mode`: sets a file's permissions on Linux and macOS, from .NET's UnixFileMode names ("UserRead,
-/// UserWrite, UserExecute") or their number, as [System.IO.File]::SetUnixFileMode does (which Windows hasn't).
+/// UserWrite, UserExecute") or chmod's number, as [System.IO.File]::SetUnixFileMode does (which Windows hasn't).
 pub fn file_mode(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     let [path, mode] = call.args.as_slice() else { return failed("file-mode", "needs a path and a mode") };
-    let Some(bits) = mode_bits(mode) else { return failed("file-mode", format!("'{}' isn't a file mode: UserRead, UserWrite, UserExecute ...", mode.to_text())) };
+    let Some(bits) = mode_bits(mode) else { return failed("file-mode", format!("'{}' isn't a file mode: 755, or UserRead, UserWrite, UserExecute ...", mode.to_text())) };
     let path = path_of(shell, path)?;
     #[cfg(unix)]
     {

@@ -36,7 +36,7 @@ pub enum StmtKind {
     Switch { value: Chain, ignore_case: bool, cases: Vec<(Vec<Expr>, Rc<Block>)>, default: Option<Rc<Block>> },
     Fn(Rc<FnDef>),
     /// A script's own parameters, bound from its arguments
-    Params(Vec<Param>),
+    Params(Params),
     Try { body: Rc<Block>, catch: Option<(String, Rc<Block>)>, finally: Option<Rc<Block>> },
     Throw(Chain),
     Return(Option<Chain>),
@@ -63,18 +63,46 @@ pub enum AssignOp {
 #[derive(Debug, Clone)]
 pub struct FnDef {
     pub name: String,
-    pub params: Vec<Param>,
+    pub params: Params,
     pub body: Rc<Block>,
+}
+
+/// A function's or script's parameters: `(a, b = 1, --flag|f; a)`.
+#[derive(Debug, Clone, Default)]
+pub struct Params {
+    pub list: Vec<Param>,
+    /// Written with `; names`: those names alone are filled by place, and an argument no parameter takes is refused
+    pub strict: bool,
+}
+
+impl std::ops::Deref for Params {
+    type Target = Vec<Param>;
+
+    fn deref(&self) -> &Vec<Param> {
+        &self.list
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
-    /// `--name`: true when given, false when not
+    /// Other names it can be given by: `--force|f`
+    pub aliases: Vec<String>,
+    /// Which argument given by place it takes (the first, 0), none for one given only by name
+    pub place: Option<usize>,
+    /// `--name`: true when given, false (or its default) when not
     pub switch: bool,
     /// `...name`: every argument no other parameter takes, as a list
     pub rest: bool,
     pub default: Option<Expr>,
+}
+
+impl Param {
+    /// The variable its value is read by: its name, each `-` as `_` (`--dry-run` is `$dry_run`), as `$dry-run` is
+    /// `$dry` and the text `-run`.
+    pub fn variable(&self) -> String {
+        self.name.replace('-', "_")
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -55,7 +55,8 @@ fn color_code(name: &str) -> Option<u8> {
     })
 }
 
-fn colored(name: &str, args: &Args, text: String) -> Res<String> {
+/// Text in the color and background given, or plain where colors aren't seen (a file, as PowerShell's Write-Host).
+fn colored(shell: &Shell, name: &str, args: &Args, text: String) -> Res<String> {
     let mut codes = Vec::new();
     if let Some(color) = args.text("color") {
         codes.push(color_code(&color).ok_or_else(|| Flow::Fail(format!("{name}: no color '{color}'")))?);
@@ -63,7 +64,7 @@ fn colored(name: &str, args: &Args, text: String) -> Res<String> {
     if let Some(color) = args.text("background") {
         codes.push(color_code(&color).ok_or_else(|| Flow::Fail(format!("{name}: no color '{color}'")))? + 10);
     }
-    if codes.is_empty() {
+    if codes.is_empty() || !shell.prints_color(name == "eprint") {
         return Ok(text);
     }
     let codes = codes.iter().map(u8::to_string).collect::<Vec<_>>().join(";");
@@ -99,7 +100,7 @@ fn print_text(shell: &Shell, name: &str, call: Call) -> Res<(String, Args)> {
         args.rest.iter().map(Value::to_text).collect::<Vec<_>>().join(" ")
     };
     // (A warning, as Write-Warning writes one: in PowerShell's warning colors)
-    let mut text = if args.has("warning") { warning_text(shell, &text) } else { colored(name, &args, text)? };
+    let mut text = if args.has("warning") { warning_text(shell, &text) } else { colored(shell, name, &args, text)? };
     if !args.has("no-newline") {
         text.push('\n');
     }

@@ -43,7 +43,7 @@ fn this_program(args: &[&str], env: &[(&str, String)], cancel: Option<Cancel>) -
 const PLAY_ROLE: [&str; 4] = ["--exact", "role_played_by_this_program", "--nocapture", "--test-threads=1"];
 
 /// Nothing, in a test run; started with `PROXSH_E2E_ROLE`, a part in a test: `parent` starts a `child` and waits for
-/// it, `child` writes its process id to `PROXSH_E2E_PIDS` and waits a minute.
+/// it, `child` writes its process id to `PROXSH_E2E_PIDS` and waits a minute, `proxsh` runs `PROXSH_E2E_SCRIPT`.
 #[test]
 fn role_played_by_this_program() {
     match std::env::var("PROXSH_E2E_ROLE").as_deref() {
@@ -57,6 +57,10 @@ fn role_played_by_this_program() {
             std::fs::write(pids.with_extension("tmp"), std::process::id().to_string()).unwrap();
             std::fs::rename(pids.with_extension("tmp"), &pids).unwrap();
             std::thread::sleep(PATIENCE);
+        }
+        Ok("proxsh") => {
+            let code = proxsh::cli::main_with(vec!["-c".into(), std::env::var("PROXSH_E2E_SCRIPT").unwrap()]);
+            std::process::exit(code);
         }
         _ => {}
     }
@@ -221,4 +225,40 @@ fn fetch_gives_the_computers_curl_its_headers_and_address_in_a_file() {
     assert_eq!((out.text(), err.text(), code), ("ok\n".to_string(), String::new(), 0));
     assert!(request.starts_with("GET /x?key=s%20t HTTP/1.1\r\n"), "{request}");
     assert!(request.contains("\r\nAuthorization: Bearer a\"b\\c\r\n"), "{request}");
+}
+
+/// 2026-12-15: errors, and text printed in a color, had the terminal's color codes in a file or another program.
+#[test]
+fn colors_stay_out_of_output_and_errors_that_go_to_a_file() {
+    let dir = temp_dir("colors");
+    let (out, err) = (dir.join("out.txt"), dir.join("err.txt"));
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(PLAY_ROLE)
+        .env("PROXSH_E2E_ROLE", "proxsh")
+        .env("PROXSH_E2E_SCRIPT", "rm missing.txt; print -c red printed; eprint -c red said; no-such-command")
+        .env_remove("NO_COLOR")
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .status()
+        .unwrap();
+    let (out, err) = (std::fs::read_to_string(out).unwrap(), std::fs::read_to_string(err).unwrap());
+    assert!(!status.success(), "{out}{err}");
+    assert!(out.contains("printed\n") && !out.contains('\u{1b}'), "{out:?}");
+    assert_eq!(err, "rm: missing.txt: no such file or folder\nsaid\nno-such-command: command not found\n");
+}
+
+/// 2026-12-15: a process could only be ended at once, not sent a signal, nor its group one.
+#[cfg(unix)]
+#[test]
+fn a_signal_reaches_a_process_and_a_group() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    for (group, signal) in [(false, 15), (true, 2)] {
+        let mut child = std::process::Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
+        RealSystem.signal(child.id(), group, 0).unwrap();
+        RealSystem.signal(child.id(), group, signal).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(signal), "group {group}");
+    }
+    assert!(RealSystem.signal(0, true, 0).is_err());
 }

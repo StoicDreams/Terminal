@@ -1,5 +1,6 @@
 //! The built-in commands, written in Rust so they work the same on every computer with nothing installed.
 
+mod checks;
 mod data;
 pub(crate) mod dotnet;
 mod fs;
@@ -141,7 +142,7 @@ commands! {
     "url-encode", "url-encode [text]", "Text with all but letters, digits and -_.~ as %XX" => data::url_encode;
     "url-decode", "url-decode [text]", "Text with %XX and + read back" => data::url_decode;
     "ps", "ps [--id n] [--name pattern]", "The running processes: Id, ProcessName, Path, CommandLine and Parent" => machine::ps;
-    "kill", "kill ids", "Stops processes at once (ids, or processes from ps)" => machine::kill;
+    "kill", "kill [-signal | -s signal] ids", "Stops processes at once (ids, or processes from ps), or sends them a signal (-TERM, -9); -- -id is a process group" => machine::kill;
     "wait-pid", "wait-pid [--timeout secs] ids", "Waits for processes to end" => machine::wait_pid;
     "start", "start [--wait] [--window] [--no-shell] [--capture] [--dir folder] [--out file] [--err file] [--in file] [--passthru] [--info map] [--env map] program [args]", "Starts a program without waiting for it (or opens a web address or document, unless --no-shell); --capture keeps its output for proc-output, --env gives its whole environment" => machine::start;
     "proc-exit", "proc-exit process", "A started program's exit code once it has ended" => machine::proc_exit;
@@ -177,14 +178,15 @@ commands! {
     "dotnet-check", "dotnet-check Type.Method argc [args]", "A .NET method's arguments checked as .NET checks them, failing as it throws" => dotnet::dotnet_check;
     "dotnet-target", "dotnet-target [--check] [--method NAME] value", "The value a .NET method is called on, failing when it's null, as PowerShell's call on $null does (and with --method, a string's method on an empty list); --check puts nothing out" => dotnet::dotnet_target;
     "dotnet-inner", "dotnet-inner text", "An error's own reason: a .NET method's exception without PowerShell's `Exception calling` around it, as a trap's $_ gives" => dotnet::dotnet_inner;
+    "param-check", "param-check name given value [--mandatory kind] [--allow kinds] [--set list] [--range limits] [--length limits] [--count limits] [--pattern regex] [--script {block}] [--not null|empty|blank] [--message text]", "Fails when a translated script's parameter was given a value it doesn't take, as [ValidateSet()] and the like do" => checks::param_check;
     "stopwatch", "stopwatch new [--start] | start | stop | restart | reset | elapsed | ms | running stopwatch", ".NET's Stopwatch: made (started), started and stopped where it's held, its time read as it is now" => dotnet::stopwatch;
     "dotnet-list", "dotnet-list method collection [args]", "A .NET collection's method (Peek, RemoveAt, Insert, a dictionary's Add), changing it where it is and failing as .NET throws" => dotnet::dotnet_list;
-    "clone", "clone [--to-array] [value]", "A list's or map's copy: a new one holding the same items, as .NET's Clone gives (--to-array: an array of them, as a collection's ToArray gives)" => data::clone;
+    "clone", "clone [--to-array] [--names names] [value]", "A list's or map's copy: a new one holding the same items, as .NET's Clone gives (--to-array: an array of them, as a collection's ToArray gives; --names: a map's keys written as these names are)" => data::clone;
     "ref-make", "ref-make name", "A reference to a variable, by its name" => data::ref_make;
     "ref-get", "ref-get ref", "The value of the variable a reference names" => data::ref_get;
     "ref-set", "ref-set ref value", "Sets the variable a reference names" => data::ref_set;
     "is-admin", "is-admin", "Whether this runs as an administrator (root on Linux and macOS)" => sys::is_admin;
-    "file-mode", "file-mode path mode", "Sets a file's permissions on Linux and macOS, from .NET's UnixFileMode names (UserRead, UserWrite, UserExecute ...) or their number" => fs::file_mode;
+    "file-mode", "file-mode path mode", "Sets a file's permissions on Linux and macOS, from .NET's UnixFileMode names (UserRead, UserWrite, UserExecute ...) or chmod's number (755)" => fs::file_mode;
     "link", "link [--hard] [-f] target path", "Makes a link to the target (symbolic unless --hard)" => fs::link;
     "group", "group [--by fields] [--no-element] [--case-sensitive]", "The input grouped by fields (or blocks): Count, Name and Group" => records::group;
     "members", "members [value]", "A value's fields: Name, MemberType and Definition" => records::members;

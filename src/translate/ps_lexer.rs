@@ -223,7 +223,7 @@ impl<'a> Lexer<'a> {
         (self.at(close) == Some('}')).then_some((c, close + 1))
     }
 
-    fn at(&self, i: usize) -> Option<char> {
+    pub fn at(&self, i: usize) -> Option<char> {
         if i < self.limit { self.c.get(i).copied() } else { None }
     }
 
@@ -753,6 +753,18 @@ impl<'a> Lexer<'a> {
         while let Some(c) = self.at(q) {
             q += 1;
             match c {
+                // (Text in quotes says nothing of where it ends: ValidatePattern('[^\]]'))
+                '\'' | '"' if has_paren => {
+                    while let Some(inner) = self.at(q) {
+                        q += 1;
+                        if inner == c {
+                            break;
+                        }
+                        if inner == '`' && c == '"' {
+                            q += 1;
+                        }
+                    }
+                }
                 '[' => depth += 1,
                 ']' => {
                     depth -= 1;
