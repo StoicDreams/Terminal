@@ -1,12 +1,19 @@
 # Proxy Terminal
 
 A shell for Linux, macOS and Windows with a language people already know, built-in commands written in Rust (nothing
-else to install), and a translator from PowerShell. It runs as a program of its own, `proxsh`, and as a library, which
-Task Proxy builds in to run PowerShell scripts where PowerShell isn't installed.
+else to install), and a translator from PowerShell. It runs as a program of its own, `proxsh`, and as a library
+for programs that run scripts.
+
+The documentation, with examples of every feature, is on
+[stoicdreams.com](https://www.stoicdreams.com/products/proxy-terminal).
+
+```bash
+cargo install proxsh
+```
 
 ```proxsh
 cd src && cargo build --release || print -c red "the build failed"
-ls -R *.rs | where { $it.size > 10000 } | sort --by size -r | each { $it.name }
+ls -R --filter *.rs | where { $it.size > 10000 } | sort --by size -r | each { $it.name }
 let version = (git describe --tags 2> /dev/null) || "none"
 fn greet(who = "world", --loud) { if $loud { upper "Hello, $who" } else { "Hello, $who" } }
 for project in (ls --dirs) { if exists (join-path $project.path Cargo.toml) { echo $project.name } }
@@ -29,9 +36,10 @@ proxsh -NoProfile -File script.ps1 args    PowerShell's own way of running a scr
 PowerShell. Most common scripts give the same output, but it is **not a one-to-one match**, so check a script with
 `proxsh translate script.ps1` and compare its output with `pwsh` before relying on it. What to expect:
 
-- **All or nothing.** The whole script is translated before anything runs. If any part can't be, none of it runs: the
-  lines it can't translate are named and the exit code is 2. `proxsh` never hands a script to PowerShell itself.
-- **Not translated:** PowerShell modules' own commands it hasn't got (Azure's `Az`, `Get-Counter`, remoting), classes,
+- **It runs as far as it can.** A statement that can't be translated stops the script only when it's reached, with exit
+  code 1 and an error naming what isn't translated. `proxsh translate` names every such line without running the script.
+- **Not translated:** PowerShell modules' own commands it hasn't got (Azure's `Az`, `Get-Counter`, remoting), classes
+  with a constructor, `$this` or properties of their own,
   `Add-Type` and runspaces, .NET types and methods beyond the common ones, Pester commands beyond its own runner's, and
   arguments a cmdlet has no parameter for.
 - **An uncaught exception ends the script** (a failed `[int]"abc"`, a .NET method that throws), with exit code 1, where
@@ -74,8 +82,8 @@ match proxsh::translate::powershell("Get-ChildItem -Directory | Select-Object -F
 ```
 
 Everything the shell asks of the computer to run a program goes through `system::System`, so a program building it in
-(or a test) can give it its own. The language, its built-in commands and the PowerShell the translator covers are
-described in the project's [Task Proxy](https://www.taskproxy.com) pages (`.taskproxy/pages`).
+(or a test) can give it its own. [Rust Library](https://www.stoicdreams.com/products/proxy-terminal/library)
+has more examples.
 
 ## Licence
 
