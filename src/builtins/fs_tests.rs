@@ -716,3 +716,45 @@ fn cp_and_mv_keep_a_file_already_there_with_n() {
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "new");
     assert_eq!(run(&dir, "mv -n a.txt c.txt; cp -n c.txt d.txt; cat --lines c.txt d.txt | join ,").0, "new,new\n");
 }
+
+/// What Remove-Item leaves without -Force is found in a folder's folders too: a read-only file, and on Unix one whose
+/// name starts with a dot.
+#[test]
+fn read_only_and_hidden_files_are_guarded() {
+    let dir = temp_dir("guarded");
+    std::fs::create_dir_all(dir.join("a/b")).unwrap();
+    std::fs::write(dir.join("a/b/plain.txt"), "p").unwrap();
+    assert_eq!(crate::builtins::fs::guarded(&dir.join("a")), None);
+    let kept = dir.join("a/b/kept.txt");
+    std::fs::write(&kept, "k").unwrap();
+    let was = std::fs::metadata(&kept).unwrap().permissions();
+    let mut read_only = was.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&kept, read_only).unwrap();
+    assert_eq!(crate::builtins::fs::guarded(&dir.join("a")), Some(kept.clone()));
+    std::fs::set_permissions(&kept, was).unwrap();
+    assert_eq!(crate::builtins::fs::guarded(&dir.join("a")), None);
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join("a/b/.hidden"), "h").unwrap();
+        assert_eq!(crate::builtins::fs::guarded(&dir.join("a")), Some(dir.join("a/b/.hidden")));
+    }
+}
+
+/// A file replaced keeps its permissions, and is never open to others while it's written.
+#[cfg(unix)]
+#[test]
+fn a_private_file_is_private_while_its_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = temp_dir("private").join("key.txt");
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mut seen = 0;
+    crate::builtins::fs::write_whole_with(&path, &mut |file| {
+        seen = file.metadata()?.permissions().mode() & 0o777;
+        std::io::Write::write_all(file, b"new")
+    })
+    .unwrap();
+    assert_eq!(seen, 0o600);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+}

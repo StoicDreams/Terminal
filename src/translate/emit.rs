@@ -1278,7 +1278,21 @@ impl Emitter {
                         _ => "set +e".into(),
                     };
                 }
-                (_, "progresspreference" | "verbosepreference" | "warningpreference" | "informationpreference" | "confirmpreference" | "debugpreference") => {
+                (_, "progresspreference" | "verbosepreference" | "warningpreference" | "informationpreference" | "debugpreference") => {
+                    return String::new();
+                }
+                // (Set so that commands only say what they'd do, or ask first: nothing here does either, and the files
+                // they'd have left were deleted, 2026-12-22)
+                (_, "whatifpreference") => {
+                    if !matches!(value, Value::Chain(chain) if single_expr(chain).and_then(|e| self.switch_value(e)) == Some(false)) {
+                        self.problem("$WhatIfPreference set to something other than $false");
+                    }
+                    return String::new();
+                }
+                (_, "confirmpreference") => {
+                    if !literal_of(value).is_some_and(|s| matches!(s.to_lowercase().as_str(), "none" | "high")) {
+                        self.problem("$ConfirmPreference set to something other than None or High");
+                    }
                     return String::new();
                 }
                 (_, "null") => {
@@ -1729,6 +1743,10 @@ impl Emitter {
                                 self.stop_command = true;
                             }
                         }
+                        // (Asking first isn't done here: run without asking, it deleted what no one said yes to)
+                        if *c == "confirm" && attached.as_ref().and_then(|v| self.switch_value(v)) != Some(false) {
+                            self.problem(format!("{cmdlet} -Confirm"));
+                        }
                         if *c == "whatif" {
                             match (attached, value.as_ref().map(|v| self.switch_value(v))) {
                                 (None, _) | (_, Some(Some(true))) => self.whatif = Some("true".into()),
@@ -1790,7 +1808,9 @@ impl Emitter {
         }
         let mut values = values.into_iter();
         for name in positional {
-            if bound.named.contains_key(name) {
+            // (With -LiteralPath, the cmdlet has no -Path: the next value is the next parameter's. Taken as the path, it
+            // named another file, which was written or emptied)
+            if bound.named.contains_key(name) || (matches!(*name, "Path" | "FilePath") && bound.named.contains_key("LiteralPath")) {
                 continue;
             }
             match values.next() {
@@ -2567,6 +2587,9 @@ impl Emitter {
                 let mut text = String::from("rm");
                 if b.has("Recurse") {
                     text.push_str(" -r");
+                }
+                if b.has("Force") {
+                    text.push_str(" --hidden");
                 }
                 if b.quiet {
                     text.push_str(" -f");

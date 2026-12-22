@@ -58,13 +58,30 @@ pub(crate) mod testing {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A new empty folder of its own for a test.
+    /// The folders a test's thread was given, removed as the thread ends (each run of the tests left hundreds behind).
+    #[derive(Default)]
+    struct Given(Vec<PathBuf>);
+
+    impl Drop for Given {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    thread_local! {
+        static GIVEN: std::cell::RefCell<Given> = std::cell::RefCell::default();
+    }
+
+    /// A new empty folder of its own for a test, removed when the test ends.
     pub fn temp_dir(name: &str) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir()
             .join(format!("proxsh-test-{}-{name}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        GIVEN.with(|given| given.borrow_mut().0.push(dir.clone()));
         // (The real path, as the shell's folder: macOS's temporary folder is behind a link. Windows gives it as a
         // verbatim path, `\\?\C:\...`, which takes no `/` between names, where a shell's folder is `C:\...`:
         // 2026-12-10, a script's "$PWD/" named no folder there)
@@ -74,6 +91,19 @@ pub(crate) mod testing {
             Some(drive) if drive.as_bytes().get(1) == Some(&b':') => PathBuf::from(drive),
             _ => real,
         }
+    }
+
+    #[test]
+    fn a_tests_folder_is_gone_once_it_ends() {
+        let dir = std::thread::spawn(|| {
+            let dir = temp_dir("gone");
+            std::fs::write(dir.join("a.txt"), "a").unwrap();
+            assert!(dir.is_dir());
+            dir
+        })
+        .join()
+        .unwrap();
+        assert!(!dir.exists());
     }
 
     /// The played computer's programs: `git` says its arguments, `fail` exits with its first, `upper` capitalizes its

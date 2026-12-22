@@ -1950,3 +1950,32 @@ fn a_changing_method_on_a_null_collection_fails() {
         "msg: You cannot call a method on a null-valued expression.\nTrue\n1\n",
     );
 }
+
+/// With -LiteralPath, a value after it is the next parameter's, never the path (2026-12-22: `Set-Content -LiteralPath
+/// a.txt b.txt` emptied b.txt).
+#[test]
+fn a_value_after_a_literal_path_is_not_the_path() {
+    ran_as_pwsh(
+        "Set-Content a.txt 'a'\nSet-Content b.txt 'b'\nSet-Content -LiteralPath a.txt b.txt\nGet-Content a.txt\nGet-Content b.txt\nAdd-Content -LiteralPath a.txt more\nGet-Content a.txt\nNew-Item -ItemType Directory sub | Out-Null\nCopy-Item -LiteralPath a.txt sub\nTest-Path sub/a.txt\nMove-Item -LiteralPath b.txt sub\nTest-Path sub/b.txt\nTest-Path b.txt\nRename-Item -LiteralPath a.txt c.txt\nTest-Path c.txt",
+        "b.txt\nb\nb.txt\nmore\nTrue\nTrue\nFalse\nTrue\n",
+    );
+}
+
+/// A folder moved into itself is refused, with nothing copied, and what's in it is kept.
+#[test]
+fn a_folder_is_never_moved_into_itself() {
+    ran_as_pwsh(
+        "New-Item -ItemType Directory sub | Out-Null\nSet-Content sub/a.txt 'a'\nforeach ($to in 'sub', 'sub/x') { try { Move-Item sub $to -ErrorAction Stop; 'moved' } catch { 'refused' } }\n(Get-ChildItem sub -Recurse).Name",
+        "refused\nrefused\na.txt\n",
+    );
+}
+
+/// Hidden files are deleted only with -Force, in a folder too (read-only ones: `builtins::fs`'s tests).
+#[cfg(unix)]
+#[test]
+fn remove_item_keeps_hidden_files_without_force() {
+    ran_as_pwsh(
+        "Set-Content .hid 'h'\nSet-Content a.txt 'a'\nNew-Item -ItemType Directory d | Out-Null\nSet-Content d/.in 'i'\nforeach ($p in '.hid', 'a.txt') { try { Remove-Item $p -ErrorAction Stop; 'deleted' } catch { 'kept' } }\ntry { Remove-Item d -Recurse -ErrorAction Stop; 'deleted' } catch { 'kept' }\nTest-Path d/.in\nRemove-Item .hid -Force\nRemove-Item d -Recurse -Force\n(Get-ChildItem -Force).Name",
+        "kept\ndeleted\nkept\nTrue\nscript.ps1\n",
+    );
+}

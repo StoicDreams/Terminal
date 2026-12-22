@@ -362,7 +362,14 @@ pub(super) fn write_whole_with(path: &Path, fill: &mut dyn FnMut(&mut std::fs::F
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     for _ in 0..100 {
         let temp = dir.join(format!(".{name}.{:08x}.tmp", super::data::next_random() as u32));
-        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // (Only this user's until it has the permissions of the file it replaces, which may be private)
+        #[cfg(unix)]
+        if existing.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut file = match options.open(&temp) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -516,8 +523,17 @@ pub fn mv(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
         if args.has("no-clobber") && target.symlink_metadata().is_ok() && !same_file(&path, &target) {
             return failed("mv", format!("{} already exists", path_text(&target)));
         }
-        if std::fs::rename(&path, &target).is_err() {
-            // (Another drive: copied, then removed)
+        // (As cp: a folder moved into itself was copied into its own copy without end)
+        if path.is_dir() && real(&target) != real(&path) && real(&target).starts_with(real(&path)) {
+            return failed("mv", format!("can't move {written} into itself"));
+        }
+        if let Err(e) = std::fs::rename(&path, &target) {
+            // (Into a folder of its name already there: what it holds is added to it)
+            let merges = path.is_dir() && target.is_dir();
+            if !merges && !another_drive(&e, &path, &target) {
+                return failed("mv", format!("{written}: {e}"));
+            }
+            // (Copied, then removed)
             copy_tree(&path, &target).or_else(|e| failed("mv", format!("{written}: {e}")))?;
             let removed = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
             removed.or_else(|e| failed("mv", format!("{written}: {e}")))?;
@@ -526,8 +542,35 @@ pub fn mv(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
     Ok(())
 }
 
+/// Whether a rename failed since the two are on different drives, for which the file is copied instead.
+fn another_drive(error: &std::io::Error, from: &Path, to: &Path) -> bool {
+    // (Windows says only that it's denied for a folder)
+    let drive = |path: &Path| path.components().next().filter(|c| matches!(c, std::path::Component::Prefix(_))).map(|c| c.as_os_str().to_ascii_lowercase());
+    error.kind() == std::io::ErrorKind::CrossesDevices || (cfg!(windows) && drive(from) != drive(to))
+}
+
+/// The first of `path` and all in it that Remove-Item leaves without -Force: hidden, or not to be written.
+pub(super) fn guarded(path: &Path) -> Option<PathBuf> {
+    let meta = path.symlink_metadata().ok()?;
+    #[cfg(windows)]
+    let hidden = {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        meta.file_attributes() & HIDDEN_OR_SYSTEM != 0
+    };
+    #[cfg(not(windows))]
+    let hidden = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+    if hidden || (meta.is_file() && meta.permissions().readonly()) {
+        return Some(path.to_path_buf());
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    std::fs::read_dir(path).ok()?.flatten().find_map(|entry| guarded(&entry.path()))
+}
+
 pub fn rm(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
-    let mut args = Args::parse("rm", call.args, &call.bare, &["r|R|recurse", "f|force"])?;
+    let mut args = Args::parse("rm", call.args, &call.bare, &["r|R|recurse", "f|force", "hidden"])?;
     // (Nothing piped to it deletes nothing, as Remove-Item given an empty pipeline does)
     let piped = call.input.is_some();
     super::no_null_path(&args.rest)?;
@@ -547,6 +590,13 @@ pub fn rm(shell: &mut Shell, call: Call, _out: &mut Out) -> Res<()> {
             }
             return super::no_path("rm", &path, &value.to_text(), "no such file or folder");
         };
+        // (A PowerShell script's, without -Force: looked for in all of a folder before anything in it is deleted)
+        if crate::value::powershell_text()
+            && !args.has("hidden")
+            && let Some(kept) = guarded(&path)
+        {
+            return failed("rm", format!("{} is hidden or read only: delete it with -Force", path_text(&kept)));
+        }
         let result = if meta.is_dir() {
             if !args.has("recurse") {
                 let empty = std::fs::read_dir(&path).map(|mut d| d.next().is_none()).unwrap_or(false);

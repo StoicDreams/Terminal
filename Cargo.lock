@@ -4,13 +4,13 @@ version = 4
 
 [[package]]
 name = "fabric_regex"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98d55edafc04782d2904060792f8825fb99719a76b5dd0deaa602776e7ac5ee1"
+checksum = "7259d71a08fd74dde210b8502f32e860ff45f68d652848c18f30d85ebb49afde"
 
 [[package]]
 name = "proxsh"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "fabric_regex",
 ]

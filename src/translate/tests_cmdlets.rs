@@ -322,7 +322,7 @@ fn remove_item() {
         ("Remove-Item -PSPath a.txt", "rm a.txt\n"),
         ("Remove-Item dist -Recurse", "rm -r dist\n"),
         ("Remove-Item dist -r", "rm -r dist\n"),
-        ("Remove-Item dist -Recurse -Force", "rm -r dist\n"),
+        ("Remove-Item dist -Recurse -Force", "rm -r --hidden dist\n"),
         ("Remove-Item dist -ErrorAction SilentlyContinue", "rm -f dist 2> /dev/null\n"),
         ("Remove-Item dist -ErrorAction Ignore", "rm -f dist 2> /dev/null\n"),
         ("Remove-Item a.txt b.txt", "rm a.txt b.txt\n"),
@@ -1903,4 +1903,18 @@ fn a_translated_move_keeps_a_file_already_there() {
     assert!(err.contains("already exists"), "{err}");
     assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "kept");
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "moved");
+}
+
+/// What makes a command only say what it would do, or ask first, is refused, so PowerShell itself runs the script
+/// (2026-12-22: it was passed over, and the files were deleted). Turned off, it's nothing to do.
+#[test]
+fn asking_first_and_a_what_if_preference_are_refused() {
+    refuses(&[
+        ("$WhatIfPreference = $true", "line 1: $WhatIfPreference set to something other than $false isn't translated"),
+        ("$ConfirmPreference = 'Low'", "line 1: $ConfirmPreference set to something other than None or High isn't translated"),
+        ("Remove-Item a.txt -Confirm", "line 1: Remove-Item -Confirm isn't translated"),
+        ("Get-Item a.txt | Remove-Item -Confirm:$true", "line 1: Remove-Item -Confirm isn't translated"),
+        ("Remove-Item a.txt -Confirm:$ask", "line 1: Remove-Item -Confirm isn't translated"),
+    ]);
+    assert_eq!(super::tests::t("$WhatIfPreference = $false"), "");
 }
